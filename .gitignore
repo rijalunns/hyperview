@@ -1,0 +1,30 @@
+# Python / Backend
+backend/venv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Local SQLite database & secrets (contains local config/encrypted keys)
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+!backend/.env.example
+
+# Node / Frontend
+frontend/node_modules/
+node_modules/
+frontend/dist/
+dist/
+*.local
+
+# OS / Editor / Logs
+.DS_Store
+Thumbs.db
+*.log

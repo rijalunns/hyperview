@@ -1,0 +1,1427 @@
+import asyncio
+import os
+import random
+import secrets
+import socket
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.agent_script import AGENT_PY_SOURCE, render_install_sh
+from app.ai_orchestrator import run_ai_agent
+from app.database import Base, SessionLocal, engine, get_db
+from app.models import (
+    AIProviderModel,
+    AgentAuthModel,
+    AlertRuleModel,
+    AlertSilenceModel,
+    ApprovalModel,
+    AuditEntryModel,
+    ChatSessionModel,
+    IncidentModel,
+    JobModel,
+    LogEntryModel,
+    MetricSampleModel,
+    NotificationChannelModel,
+    PolicySettingsModel,
+    RecipeModel,
+    ReportModel,
+    ServerModel,
+    UptimeMonitorModel,
+)
+from app.observability import (
+    compute_log_histogram,
+    compute_log_patterns,
+    compute_server_forecast,
+    probe_monitor,
+)
+from app.security import decrypt_secret, encrypt_secret, mask_secret
+from app.seed import seed_database
+from app.services import (
+    append_audit,
+    approve_request,
+    execute_recipe,
+    execute_service_action,
+    get_metric_series,
+    get_server_logs,
+    get_server_processes,
+    now_iso,
+    send_telegram_message,
+)
+
+load_dotenv()
+
+CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    if o.strip()
+]
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        seed_database(db)
+    finally:
+        db.close()
+    yield
+
+
+app = FastAPI(title="HyperView Control Plane API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS or ["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _to_dict(obj) -> dict:
+    return {c.name: getattr(obj, c.name) for c in obj.__table__.columns}
+
+
+def _provider_public(p: AIProviderModel) -> dict:
+    has_key = bool(p.apiKeyEncrypted and not (p.apiKeyMasked or "").endswith("demo"))
+    return {
+        "id": p.id,
+        "name": p.name,
+        "type": p.type,
+        "baseUrl": p.baseUrl,
+        "model": p.model,
+        "apiKeyMasked": p.apiKeyMasked,
+        "hasApiKey": has_key,
+        "role": p.role,
+        "supportsTools": p.supportsTools,
+        "isDefault": p.isDefault,
+        "status": p.status,
+        "tokensToday": p.tokensToday,
+        "costTodayUsd": p.costTodayUsd,
+    }
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "service": "hyperview-backend", "version": "0.1.0"}
+
+
+@app.get("/api/bootstrap")
+def bootstrap(db: Session = Depends(get_db)):
+    policy = db.query(PolicySettingsModel).filter_by(id="global").first()
+    servers = db.query(ServerModel).all()
+    forecasts = {s.id: compute_server_forecast(s) for s in servers}
+    return {
+        "servers": [_to_dict(x) for x in servers],
+        "incidents": [_to_dict(x) for x in db.query(IncidentModel).order_by(IncidentModel.startedAt.desc()).all()],
+        "approvals": [_to_dict(x) for x in db.query(ApprovalModel).order_by(ApprovalModel.requestedAt.desc()).all()],
+        "jobs": [_to_dict(x) for x in db.query(JobModel).order_by(JobModel.startedAt.desc()).all()],
+        "recipes": [_to_dict(x) for x in db.query(RecipeModel).all()],
+        "reports": [_to_dict(x) for x in db.query(ReportModel).order_by(ReportModel.createdAt.desc()).all()],
+        "alertRules": [_to_dict(x) for x in db.query(AlertRuleModel).all()],
+        "alertSilences": [_to_dict(x) for x in db.query(AlertSilenceModel).order_by(AlertSilenceModel.startsAt.desc()).all()],
+        "uptimeMonitors": [_to_dict(x) for x in db.query(UptimeMonitorModel).all()],
+        "forecasts": forecasts,
+        "auditLog": [_to_dict(x) for x in db.query(AuditEntryModel).order_by(AuditEntryModel.at.desc()).limit(200).all()],
+        "aiProviders": [_provider_public(x) for x in db.query(AIProviderModel).all()],
+        "notificationChannels": [_to_dict(x) for x in db.query(NotificationChannelModel).all()],
+        "policy": _to_dict(policy) if policy else None,
+        "chatSessions": [_to_dict(x) for x in db.query(ChatSessionModel).order_by(ChatSessionModel.createdAt.desc()).all()],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Servers
+# ---------------------------------------------------------------------------
+class EnrollServerBody(BaseModel):
+    name: str
+    env: str = "lab"
+    provider: str = "virtualbox"
+
+
+@app.post("/api/servers/enroll")
+def enroll_server(body: EnrollServerBody, db: Session = Depends(get_db)):
+    srv = ServerModel(
+        id=f"srv-{random.randint(10, 99)}{uuid.uuid4().hex[:2]}",
+        name=body.name.strip() or "new-node",
+        hostname=f"{body.name.strip() or 'new-node'}.local",
+        ip=f"192.168.56.{random.randint(105, 199)}" if body.provider == "virtualbox" else f"192.168.1.{random.randint(40, 140)}",
+        os="Ubuntu 24.04 LTS",
+        provider=body.provider,
+        env=body.env,
+        status="online",
+        location="Laptop · VirtualBox" if body.provider == "virtualbox" else ("Home Lab · Proxmox" if body.provider == "proxmox" else "Remote VPS"),
+        agentVersion="0.1.0",
+        uptimeSec=120,
+        cpuCores=2,
+        ramTotalGb=4,
+        diskTotalGb=40,
+        metrics={"cpu": 11, "ram": 34, "disk": 21, "swap": 0, "load1": 0.18, "netIn": 0.7, "netOut": 0.5},
+        tags=["new", body.env],
+        lastSeen=now_iso(),
+        modeOverride=None,
+        services=[{"name": "ssh", "status": "running", "port": 22}, {"name": "hyperview-agent", "status": "running"}],
+    )
+    db.add(srv)
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="agent.enroll",
+        target=srv.name,
+        decision=None,
+        detail={"id": f"Agent baru {srv.name} ({srv.provider}) terdaftar", "en": f"New agent {srv.name} ({srv.provider}) enrolled"},
+        ip=srv.ip,
+    )
+    return _to_dict(srv)
+
+
+@app.post("/api/servers/tick")
+def tick_servers(db: Session = Depends(get_db)):
+    real_ids = {a.serverId for a in db.query(AgentAuthModel).filter_by(isReal=True).all()}
+    rows = db.query(ServerModel).all()
+    now_dt = datetime.now(timezone.utc)
+    for srv in rows:
+        if srv.id in real_ids:
+            try:
+                last_dt = datetime.fromisoformat(srv.lastSeen.replace("Z", "+00:00"))
+                if (now_dt - last_dt).total_seconds() > 8:
+                    srv.status = "offline"
+                    srv.uptimeSec = 0
+                    m = dict(srv.metrics or {})
+                    m.update({"cpu": 0, "ram": 0, "swap": 0, "load1": 0, "netIn": 0, "netOut": 0})
+                    srv.metrics = m
+            except Exception:
+                pass
+            continue
+        if srv.status == "offline":
+            continue
+        m = dict(srv.metrics or {})
+        is_crit = srv.status == "critical"
+        cpu_min, cpu_max = (90, 99) if is_crit else (4, 78)
+        m["cpu"] = round(max(cpu_min, min(cpu_max, float(m.get("cpu", 10)) + (random.random() - 0.5) * 4.5)))
+        m["ram"] = round(max(15, min(97 if is_crit else 90, float(m.get("ram", 30)) + (random.random() - 0.5) * 1.8)))
+        m["load1"] = round(max(0.05, min(8.5, float(m.get("load1", 0.5)) + (random.random() - 0.5) * 0.18)), 2)
+        m["netIn"] = round(max(0.1, min(80.0, float(m.get("netIn", 1.0)) + (random.random() - 0.5) * 1.4)), 1)
+        m["netOut"] = round(max(0.1, min(120.0, float(m.get("netOut", 1.0)) + (random.random() - 0.5) * 2.1)), 1)
+        srv.metrics = m
+        srv.uptimeSec = (srv.uptimeSec or 0) + 5
+        srv.lastSeen = now_iso()
+    db.commit()
+    return [_to_dict(x) for x in rows]
+
+
+@app.delete("/api/servers/{server_id}")
+def delete_server(server_id: str, db: Session = Depends(get_db)):
+    srv = db.query(ServerModel).filter_by(id=server_id).first()
+    if srv:
+        sname = srv.name
+        db.query(AgentAuthModel).filter_by(serverId=server_id).delete()
+        db.query(MetricSampleModel).filter_by(serverId=server_id).delete()
+        db.delete(srv)
+        db.commit()
+        append_audit(
+            db,
+            actor="admin",
+            actor_name="admin",
+            action="server.delete",
+            target=sname,
+            decision=None,
+            detail={"id": f"Server {sname} dihapus", "en": f"Server {sname} deleted"},
+            ip="192.168.1.10",
+        )
+    return {"ok": True}
+
+
+class ModeOverrideBody(BaseModel):
+    mode: str | None = None
+
+
+@app.patch("/api/servers/{server_id}/mode")
+def set_server_mode(server_id: str, body: ModeOverrideBody, db: Session = Depends(get_db)):
+    srv = db.query(ServerModel).filter_by(id=server_id).first()
+    if not srv:
+        raise HTTPException(404, "Server not found")
+    srv.modeOverride = body.mode
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="policy.server_override",
+        target=srv.name,
+        decision=None,
+        detail={
+            "id": f"Override mode server {srv.name} diubah ke {body.mode or 'Inherit'}",
+            "en": f"Server {srv.name} mode override set to {body.mode or 'Inherit'}",
+        },
+        ip="192.168.1.10",
+    )
+    return _to_dict(srv)
+
+
+@app.get("/api/servers/{server_id}/telemetry")
+def server_telemetry(server_id: str, metric: str = "cpu", range: str = "1h", db: Session = Depends(get_db)):
+    srv = db.query(ServerModel).filter_by(id=server_id).first()
+    if not srv:
+        raise HTTPException(404, "Server not found")
+    incs = db.query(IncidentModel).filter_by(serverId=server_id).all()
+    jobs = db.query(JobModel).filter_by(serverId=server_id).all()
+    annotations = []
+    for inc in incs:
+        annotations.append({"at": inc.startedAt, "type": "incident", "label": inc.id})
+        if inc.resolvedAt:
+            annotations.append({"at": inc.resolvedAt, "type": "resolved", "label": f"{inc.id} resolved"})
+    for j in jobs:
+        annotations.append({"at": j.startedAt, "type": "job", "label": j.id})
+    return {
+        "series": get_metric_series(srv, metric, range, db=db),
+        "seriesMap": {
+            "cpu": get_metric_series(srv, "cpu", range, db=db),
+            "ram": get_metric_series(srv, "ram", range, db=db),
+            "swap": get_metric_series(srv, "swap", range, db=db),
+            "netIn": get_metric_series(srv, "netIn", range, db=db),
+            "netOut": get_metric_series(srv, "netOut", range, db=db),
+        },
+        "processes": get_server_processes(srv, db=db),
+        "logs": get_server_logs(srv, db=db),
+        "annotations": annotations,
+        "forecast": compute_server_forecast(srv),
+    }
+
+
+class ServiceActionBody(BaseModel):
+    service: str
+    action: str
+    triggeredBy: str = "admin"
+
+
+@app.post("/api/servers/{server_id}/service")
+def service_action(server_id: str, body: ServiceActionBody, db: Session = Depends(get_db)):
+    return execute_service_action(
+        db,
+        server_id=server_id,
+        service=body.service,
+        action=body.action,
+        triggered_by=body.triggeredBy,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Incidents
+# ---------------------------------------------------------------------------
+class SimulateIncidentBody(BaseModel):
+    serverId: str | None = None
+
+
+@app.post("/api/incidents/simulate")
+def simulate_incident(body: SimulateIncidentBody, db: Session = Depends(get_db)):
+    target = (
+        db.query(ServerModel).filter_by(id=body.serverId).first()
+        if body.serverId
+        else db.query(ServerModel).filter_by(status="online").first()
+    ) or db.query(ServerModel).first()
+    if not target:
+        raise HTTPException(404, "No server")
+
+    inc_id = f"INC-{random.randint(1050, 1999)}"
+    ts = now_iso()
+    inc = IncidentModel(
+        id=inc_id,
+        serverId=target.id,
+        title={"id": f"Lonjakan CPU mendadak di {target.name}", "en": f"Sudden CPU spike on {target.name}"},
+        severity="critical",
+        status="waiting_approval",
+        metric="cpu",
+        value=94,
+        startedAt=ts,
+        resolvedAt=None,
+        aiSummary={
+            "id": f"AI mendeteksi beban CPU 94% pada {target.name}. Worker aplikasi memakai resource berlebih dan perlu restart graceful.",
+            "en": f"AI detected 94% CPU load on {target.name}. Application worker is consuming excessive resources and needs a graceful restart.",
+        },
+        rootCause={"id": "Lonjakan request serentak / worker hang.", "en": "Concurrent request spike / hung worker."},
+        timeline=[
+            {"at": ts, "type": "alert", "message": {"id": "Alert HighCPU menyala (94%)", "en": "HighCPU alert fired (94%)"}},
+            {"at": ts, "type": "ai", "message": {"id": "AI selesai menginvestigasi & menyiapkan usulan mitigasi", "en": "AI finished investigation & prepared mitigation proposal"}},
+        ],
+    )
+    db.add(inc)
+    svc_name = (target.services[0]["name"] if target.services else "nginx")
+    apr = ApprovalModel(
+        id=f"APR-{random.randint(310, 999)}",
+        serverId=target.id,
+        incidentId=inc_id,
+        tool="restart_service",
+        params={"service": svc_name},
+        risk="low",
+        reason={"id": f"Mitigasi insiden {inc_id}: restart {svc_name} di {target.name}.", "en": f"Mitigate incident {inc_id}: restart {svc_name} on {target.name}."},
+        plan=[{"id": f"Cek proses {svc_name}", "en": f"Check {svc_name}"}, {"id": f"Restart {svc_name}", "en": f"Restart {svc_name}"}],
+        preview=f"systemctl restart {svc_name}",
+        rollback=None,
+        requestedAt=ts,
+        requestedBy="ai",
+        status="pending",
+        decidedAt=None,
+    )
+    db.add(apr)
+    target.status = "warning"
+    m = dict(target.metrics or {})
+    m.update({"cpu": 94, "load1": 4.9})
+    target.metrics = m
+    db.commit()
+    append_audit(
+        db,
+        actor="system",
+        actor_name="alert-engine",
+        action="incident.open",
+        target=target.name,
+        decision=None,
+        detail={"id": f"{inc_id} simulasi HighCPU 94%", "en": f"{inc_id} simulated HighCPU 94%"},
+    )
+    return _to_dict(inc)
+
+
+@app.post("/api/incidents/{inc_id}/resolve")
+def resolve_incident(inc_id: str, db: Session = Depends(get_db)):
+    inc = db.query(IncidentModel).filter_by(id=inc_id).first()
+    if not inc:
+        raise HTTPException(404, "Incident not found")
+    ts = now_iso()
+    inc.status = "resolved"
+    inc.resolvedAt = ts
+    inc.timeline = list(inc.timeline or []) + [{"at": ts, "type": "resolved", "message": {"id": "Ditandai selesai oleh admin", "en": "Marked resolved by admin"}}]
+    db.commit()
+    return _to_dict(inc)
+
+
+@app.post("/api/incidents/{inc_id}/ignore")
+def ignore_incident(inc_id: str, db: Session = Depends(get_db)):
+    inc = db.query(IncidentModel).filter_by(id=inc_id).first()
+    if not inc:
+        raise HTTPException(404, "Incident not found")
+    ts = now_iso()
+    inc.status = "ignored"
+    inc.timeline = list(inc.timeline or []) + [{"at": ts, "type": "note", "message": {"id": "Diabaikan oleh admin", "en": "Ignored by admin"}}]
+    db.commit()
+    return _to_dict(inc)
+
+
+# ---------------------------------------------------------------------------
+# Approvals & Recipes
+# ---------------------------------------------------------------------------
+@app.post("/api/approvals/{approval_id}/approve")
+def approve(approval_id: str, db: Session = Depends(get_db)):
+    job = approve_request(db, approval_id)
+    if not job:
+        raise HTTPException(404, "Pending approval not found")
+    return _to_dict(job)
+
+
+@app.post("/api/approvals/{approval_id}/reject")
+def reject(approval_id: str, db: Session = Depends(get_db)):
+    apr = db.query(ApprovalModel).filter_by(id=approval_id).first()
+    if not apr or apr.status != "pending":
+        raise HTTPException(404, "Pending approval not found")
+    srv = db.query(ServerModel).filter_by(id=apr.serverId).first()
+    apr.status = "rejected"
+    apr.decidedAt = now_iso()
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="approval.reject",
+        target=srv.name if srv else apr.serverId,
+        decision="DENY",
+        detail={"id": f"{apr.id} ({apr.tool}) ditolak admin", "en": f"{apr.id} ({apr.tool}) rejected by admin"},
+        ip="192.168.1.10",
+    )
+    return _to_dict(apr)
+
+
+class RunRecipeBody(BaseModel):
+    serverId: str
+    params: dict = {}
+    triggeredBy: str = "admin"
+
+
+@app.post("/api/recipes/{recipe_id}/run")
+def run_recipe_endpoint(recipe_id: str, body: RunRecipeBody, db: Session = Depends(get_db)):
+    return execute_recipe(
+        db,
+        recipe_id=recipe_id,
+        server_id=body.serverId,
+        params=body.params,
+        triggered_by=body.triggeredBy,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Reports
+# ---------------------------------------------------------------------------
+class GenerateReportBody(BaseModel):
+    type: str = "daily"
+
+
+@app.post("/api/reports/generate")
+def generate_report(body: GenerateReportBody, db: Session = Depends(get_db)):
+    servers = db.query(ServerModel).all()
+    incidents = db.query(IncidentModel).all()
+    approvals = db.query(ApprovalModel).all()
+    online_srvs = [s for s in servers if s.status != "offline"]
+    avg_cpu = round(sum(float(s.metrics.get("cpu", 0)) for s in online_srvs) / max(1, len(online_srvs)))
+    avg_ram = round(sum(float(s.metrics.get("ram", 0)) for s in online_srvs) / max(1, len(online_srvs)))
+    open_inc = sum(1 for i in incidents if i.status not in ("resolved", "ignored"))
+    pend_apr = sum(1 for a in approvals if a.status == "pending")
+    ts = now_iso()
+    days = 1 if body.type == "daily" else 7
+    rpt = ReportModel(
+        id=f"RPT-{random.randint(320, 999)}",
+        type=body.type,
+        title={
+            "id": f"Laporan {'Harian' if body.type == 'daily' else 'Mingguan'} (Dibuat Langsung)",
+            "en": f"{'Daily' if body.type == 'daily' else 'Weekly'} Report (Generated Now)",
+        },
+        periodStart=(datetime.now(timezone.utc) - timedelta(days=days)).isoformat(),
+        periodEnd=ts,
+        createdAt=ts,
+        summary={
+            "id": f"{len(online_srvs)}/{len(servers)} server online, {open_inc} insiden aktif, rata-rata CPU {avg_cpu}% & RAM {avg_ram}%.",
+            "en": f"{len(online_srvs)}/{len(servers)} servers online, {open_inc} open incidents, avg CPU {avg_cpu}% & RAM {avg_ram}%.",
+        },
+        highlights=[
+            {"label": {"id": "Server Online", "en": "Online Servers"}, "value": f"{len(online_srvs)}/{len(servers)}", "trend": "flat"},
+            {"label": {"id": "CPU Rata-rata", "en": "Avg CPU"}, "value": f"{avg_cpu}%", "trend": "flat"},
+            {"label": {"id": "RAM Rata-rata", "en": "Avg RAM"}, "value": f"{avg_ram}%", "trend": "flat"},
+            {"label": {"id": "Insiden Aktif", "en": "Open Incidents"}, "value": str(open_inc), "trend": "up" if open_inc > 0 else "down"},
+        ],
+        content={
+            "id": f"## Ringkasan Fleet Saat Ini\n- **Total Server:** {len(servers)} ({len(online_srvs)} online)\n- **Rata-rata CPU:** {avg_cpu}% | **Rata-rata RAM:** {avg_ram}%\n- **Insiden Aktif:** {open_inc} | **Approval Menunggu:** {pend_apr}",
+            "en": f"## Current Fleet Summary\n- **Total Servers:** {len(servers)} ({len(online_srvs)} online)\n- **Average CPU:** {avg_cpu}% | **Average RAM:** {avg_ram}%\n- **Open Incidents:** {open_inc} | **Pending Approvals:** {pend_apr}",
+        },
+    )
+    db.add(rpt)
+    db.commit()
+    return _to_dict(rpt)
+
+
+# ---------------------------------------------------------------------------
+# Alert Rules
+# ---------------------------------------------------------------------------
+class AlertRuleBody(BaseModel):
+    name: str
+    metric: str
+    operator: str
+    threshold: float
+    durationMin: int
+    severity: str
+    scope: str
+    enabled: bool = True
+    aiAutoInvestigate: bool = True
+
+
+@app.post("/api/alerts")
+def create_alert(body: AlertRuleBody, db: Session = Depends(get_db)):
+    rule = AlertRuleModel(id=f"AR-{random.randint(10, 999)}", **body.model_dump())
+    db.add(rule)
+    db.commit()
+    return _to_dict(rule)
+
+
+@app.patch("/api/alerts/{rule_id}/toggle")
+def toggle_alert(rule_id: str, field: str = "enabled", db: Session = Depends(get_db)):
+    rule = db.query(AlertRuleModel).filter_by(id=rule_id).first()
+    if not rule:
+        raise HTTPException(404, "Alert rule not found")
+    if field == "aiAutoInvestigate":
+        rule.aiAutoInvestigate = not rule.aiAutoInvestigate
+    else:
+        rule.enabled = not rule.enabled
+    db.commit()
+    return _to_dict(rule)
+
+
+@app.delete("/api/alerts/{rule_id}")
+def delete_alert(rule_id: str, db: Session = Depends(get_db)):
+    rule = db.query(AlertRuleModel).filter_by(id=rule_id).first()
+    if rule:
+        db.delete(rule)
+        db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# AI Providers, Notifications, Policy Settings
+# ---------------------------------------------------------------------------
+class ProviderBody(BaseModel):
+    name: str
+    type: str
+    baseUrl: str
+    model: str
+    apiKey: str = ""
+    role: str = "both"
+    isDefault: bool = False
+
+
+@app.post("/api/providers")
+def add_provider(body: ProviderBody, db: Session = Depends(get_db)):
+    if body.isDefault:
+        db.query(AIProviderModel).update({AIProviderModel.isDefault: False})
+    clean_key = body.apiKey.strip()
+    prov = AIProviderModel(
+        id=f"prov-{uuid.uuid4().hex[:6]}",
+        name=body.name,
+        type=body.type,
+        baseUrl=body.baseUrl,
+        model=body.model,
+        apiKeyEncrypted=encrypt_secret(clean_key) if clean_key else "",
+        apiKeyMasked=mask_secret(clean_key),
+        role=body.role,
+        supportsTools=True,
+        isDefault=body.isDefault,
+        status="untested",
+        tokensToday=0,
+        costTodayUsd=0.0,
+    )
+    db.add(prov)
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="provider.create",
+        target=prov.name,
+        decision=None,
+        detail={"id": f"Menambahkan provider LLM {prov.name} ({prov.model})", "en": f"Added LLM provider {prov.name} ({prov.model})"},
+        ip="192.168.1.10",
+    )
+    return _provider_public(prov)
+
+
+class ProviderPatchBody(BaseModel):
+    name: str | None = None
+    type: str | None = None
+    baseUrl: str | None = None
+    model: str | None = None
+    apiKey: str | None = None
+    role: str | None = None
+    isDefault: bool | None = None
+
+
+@app.patch("/api/providers/{prov_id}")
+def update_provider(prov_id: str, body: ProviderPatchBody, db: Session = Depends(get_db)):
+    prov = db.query(AIProviderModel).filter_by(id=prov_id).first()
+    if not prov:
+        raise HTTPException(404, "Provider not found")
+    if body.isDefault is True:
+        db.query(AIProviderModel).update({AIProviderModel.isDefault: False})
+        prov.isDefault = True
+    elif body.isDefault is False:
+        prov.isDefault = False
+
+    if body.name is not None:
+        prov.name = body.name
+    if body.type is not None:
+        prov.type = body.type
+    if body.baseUrl is not None:
+        prov.baseUrl = body.baseUrl
+    if body.model is not None:
+        prov.model = body.model
+    if body.role is not None:
+        prov.role = body.role
+    if body.apiKey is not None and body.apiKey.strip():
+        clean_key = body.apiKey.strip()
+        prov.apiKeyEncrypted = encrypt_secret(clean_key)
+        prov.apiKeyMasked = mask_secret(clean_key)
+        prov.status = "untested"
+
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="provider.update",
+        target=prov.name,
+        decision=None,
+        detail={"id": f"Memperbarui provider LLM {prov.name} ({prov.model})", "en": f"Updated LLM provider {prov.name} ({prov.model})"},
+        ip="192.168.1.10",
+    )
+    return _provider_public(prov)
+
+
+class FetchModelsBody(BaseModel):
+    baseUrl: str
+    apiKey: str = ""
+    providerId: str | None = None
+
+
+@app.post("/api/providers/fetch-models")
+async def fetch_provider_models(body: FetchModelsBody, db: Session = Depends(get_db)):
+    key = body.apiKey.strip()
+    if not key and body.providerId:
+        prov = db.query(AIProviderModel).filter_by(id=body.providerId).first()
+        if prov and prov.apiKeyEncrypted:
+            key = decrypt_secret(prov.apiKeyEncrypted)
+
+    url = f"{body.baseUrl.rstrip('/')}/models"
+    headers = {"Content-Type": "application/json"}
+    if key and not key.endswith("demo"):
+        headers["Authorization"] = f"Bearer {key}"
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.get(url, headers=headers)
+            res.raise_for_status()
+            data = res.json()
+    except Exception as e:
+        raise HTTPException(502, f"Failed to fetch models: {e}")
+
+    raw_items = data.get("data") if isinstance(data, dict) else None
+    if raw_items is None and isinstance(data, dict):
+        raw_items = data.get("models")
+    models: list[str] = []
+    if isinstance(raw_items, list):
+        for item in raw_items:
+            if isinstance(item, dict):
+                mid = item.get("id") or item.get("name")
+                if isinstance(mid, str) and mid.strip():
+                    models.append(mid.strip())
+            elif isinstance(item, str) and item.strip():
+                models.append(item.strip())
+
+    unique_sorted = sorted(set(models))[:150]
+    return {"models": unique_sorted}
+
+
+@app.post("/api/providers/{prov_id}/default")
+def set_default_provider(prov_id: str, db: Session = Depends(get_db)):
+    db.query(AIProviderModel).update({AIProviderModel.isDefault: False})
+    prov = db.query(AIProviderModel).filter_by(id=prov_id).first()
+    if not prov:
+        raise HTTPException(404, "Provider not found")
+    prov.isDefault = True
+    db.commit()
+    return _provider_public(prov)
+
+
+@app.post("/api/providers/{prov_id}/test")
+async def test_provider(prov_id: str, db: Session = Depends(get_db)):
+    prov = db.query(AIProviderModel).filter_by(id=prov_id).first()
+    if not prov:
+        raise HTTPException(404, "Provider not found")
+    key = decrypt_secret(prov.apiKeyEncrypted) if prov.apiKeyEncrypted else ""
+    if not key or key.startswith("sk-...demo") or key.startswith("sk-or-...demo"):
+        prov.status = "ok"
+        db.commit()
+        return {"ok": True, "latencyMs": 185, "supportsTools": True, "mode": "demo"}
+
+    t0 = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            res = await client.post(
+                f"{prov.baseUrl.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={"model": prov.model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 5, "stream": False},
+            )
+            res.raise_for_status()
+        latency = int((time.monotonic() - t0) * 1000)
+        prov.status = "ok"
+        db.commit()
+        return {"ok": True, "latencyMs": latency, "supportsTools": True, "mode": "live"}
+    except Exception as e:
+        prov.status = "error"
+        db.commit()
+        raise HTTPException(502, f"Provider test failed: {e}")
+
+
+@app.delete("/api/providers/{prov_id}")
+def delete_provider(prov_id: str, db: Session = Depends(get_db)):
+    prov = db.query(AIProviderModel).filter_by(id=prov_id).first()
+    if prov:
+        db.delete(prov)
+        db.commit()
+    return {"ok": True}
+
+
+class ChannelPatchBody(BaseModel):
+    enabled: bool | None = None
+    config: dict | None = None
+    events: list[str] | None = None
+
+
+@app.patch("/api/notifications/{channel_id}")
+def update_channel(channel_id: str, body: ChannelPatchBody, db: Session = Depends(get_db)):
+    ch = db.query(NotificationChannelModel).filter_by(id=channel_id).first()
+    if not ch:
+        raise HTTPException(404, "Channel not found")
+    if body.enabled is not None:
+        ch.enabled = body.enabled
+    if body.config is not None:
+        ch.config = body.config
+    if body.events is not None:
+        ch.events = body.events
+    db.commit()
+    return _to_dict(ch)
+
+
+@app.post("/api/notifications/telegram/test")
+async def test_telegram(db: Session = Depends(get_db)):
+    ok, msg = await send_telegram_message(
+        db,
+        "✅ <b>HyperView</b>: Tes notifikasi Telegram berhasil terhubung!",
+    )
+    return {"ok": ok, "detail": msg}
+
+
+@app.post("/api/reports/{report_id}/send-telegram")
+async def send_report_telegram(report_id: str, db: Session = Depends(get_db)):
+    rpt = db.query(ReportModel).filter_by(id=report_id).first()
+    if not rpt:
+        raise HTTPException(404, "Report not found")
+    title = (rpt.title or {}).get("id", report_id)
+    summary = (rpt.summary or {}).get("id", "")
+    ok, msg = await send_telegram_message(db, f"📊 <b>{title}</b>\n{summary}")
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="report.send_telegram",
+        target=report_id,
+        decision=None,
+        detail={"id": f"Laporan {report_id} dikirim ke Telegram ({msg})", "en": f"Report {report_id} sent to Telegram ({msg})"},
+        ip="192.168.1.10",
+    )
+    return {"ok": ok, "detail": msg}
+
+
+@app.patch("/api/policy")
+def update_policy(patch: dict, db: Session = Depends(get_db)):
+    p = db.query(PolicySettingsModel).filter_by(id="global").first()
+    if not p:
+        raise HTTPException(404, "Policy not found")
+    for k, v in patch.items():
+        if hasattr(p, k) and k != "id":
+            setattr(p, k, v)
+    db.commit()
+    if "killSwitch" in patch:
+        append_audit(
+            db,
+            actor="admin",
+            actor_name="admin",
+            action="policy.kill_switch",
+            target="global",
+            decision="DENY" if patch["killSwitch"] else "ALLOW",
+            detail={
+                "id": "Kill Switch AI DIAKTIFKAN" if patch["killSwitch"] else "Kill Switch AI dinonaktifkan",
+                "en": "AI Kill Switch ACTIVATED" if patch["killSwitch"] else "AI Kill Switch disabled",
+            },
+            ip="192.168.1.10",
+        )
+    elif "globalMode" in patch or "envModes" in patch or "supervisedMatrix" in patch:
+        append_audit(
+            db,
+            actor="admin",
+            actor_name="admin",
+            action="policy.update",
+            target="global",
+            decision=None,
+            detail={"id": "Kebijakan otonomi AI diperbarui", "en": "AI autonomy policy updated"},
+            ip="192.168.1.10",
+        )
+    return _to_dict(p)
+
+
+# ---------------------------------------------------------------------------
+# AI Console Chat
+# ---------------------------------------------------------------------------
+class CreateSessionBody(BaseModel):
+    targetServerId: str | None = None
+    title: str = "HyperView Ops"
+
+
+@app.post("/api/chat/sessions")
+def create_chat_session(body: CreateSessionBody, db: Session = Depends(get_db)):
+    sess = ChatSessionModel(
+        id=f"chat-{uuid.uuid4().hex[:8]}",
+        title=body.title,
+        createdAt=now_iso(),
+        targetServerId=body.targetServerId,
+        messages=[],
+    )
+    db.add(sess)
+    db.commit()
+    return _to_dict(sess)
+
+
+@app.delete("/api/chat/sessions/{session_id}")
+def delete_chat_session(session_id: str, db: Session = Depends(get_db)):
+    sess = db.query(ChatSessionModel).filter_by(id=session_id).first()
+    if sess:
+        db.delete(sess)
+        db.commit()
+    return {"ok": True}
+
+
+class SendChatBody(BaseModel):
+    text: str
+    targetServerId: str | None = None
+    lang: str = "id"
+    providerId: str | None = None
+    model: str | None = None
+
+
+@app.post("/api/chat/sessions/{session_id}/message")
+async def send_chat_message(session_id: str, body: SendChatBody, db: Session = Depends(get_db)):
+    sess = db.query(ChatSessionModel).filter_by(id=session_id).first()
+    if not sess:
+        sess = ChatSessionModel(
+            id=session_id,
+            title="HyperView Ops",
+            createdAt=now_iso(),
+            targetServerId=body.targetServerId,
+            messages=[],
+        )
+        db.add(sess)
+        db.commit()
+
+    user_msg = {
+        "id": f"msg-u-{uuid.uuid4().hex[:8]}",
+        "role": "user",
+        "content": body.text,
+        "createdAt": now_iso(),
+    }
+    assistant_msg = await run_ai_agent(
+        db,
+        prompt=body.text,
+        target_server_id=body.targetServerId or sess.targetServerId,
+        lang=body.lang,
+        provider_id=body.providerId,
+        model_override=body.model,
+    )
+
+    msgs = list(sess.messages or [])
+    if len(msgs) == 0:
+        sess.title = body.text[:34] + ("..." if len(body.text) > 34 else "")
+    if body.targetServerId is not None:
+        sess.targetServerId = body.targetServerId
+    msgs.extend([user_msg, assistant_msg])
+    sess.messages = msgs
+    db.commit()
+    return {"session": _to_dict(sess), "userMessage": user_msg, "assistantMessage": assistant_msg}
+
+
+# ---------------------------------------------------------------------------
+# Uptime, Port & SSL Monitors (Live Check)
+# ---------------------------------------------------------------------------
+class UptimeMonitorBody(BaseModel):
+    name: str
+    type: str = "http"
+    target: str
+    intervalSec: int = 60
+
+
+@app.get("/api/uptime")
+def list_uptime(db: Session = Depends(get_db)):
+    return [_to_dict(x) for x in db.query(UptimeMonitorModel).all()]
+
+
+@app.post("/api/uptime")
+async def create_uptime(body: UptimeMonitorBody, db: Session = Depends(get_db)):
+    mon = UptimeMonitorModel(
+        id=f"MON-{random.randint(10, 999)}",
+        name=body.name.strip() or body.target.strip(),
+        type=body.type if body.type in ("http", "tcp") else "http",
+        target=body.target.strip(),
+        intervalSec=max(10, body.intervalSec),
+        status="up",
+        latencyMs=0,
+        statusCode=None,
+        sslDaysLeft=None,
+        sslIssuer=None,
+        uptimePct=100.0,
+        lastChecked=now_iso(),
+        lastError=None,
+        history=[],
+    )
+    await probe_monitor(mon)
+    db.add(mon)
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="uptime.create",
+        target=mon.target,
+        decision=None,
+        detail={"id": f"Menambahkan monitor uptime {mon.name} ({mon.status})", "en": f"Added uptime monitor {mon.name} ({mon.status})"},
+        ip="192.168.1.10",
+    )
+    return _to_dict(mon)
+
+
+@app.post("/api/uptime/check-all")
+async def check_all_uptime(db: Session = Depends(get_db)):
+    monitors = db.query(UptimeMonitorModel).all()
+    await asyncio.gather(*(probe_monitor(m) for m in monitors))
+    db.commit()
+    return [_to_dict(m) for m in monitors]
+
+
+@app.post("/api/uptime/{mon_id}/check")
+async def check_one_uptime(mon_id: str, db: Session = Depends(get_db)):
+    mon = db.query(UptimeMonitorModel).filter_by(id=mon_id).first()
+    if not mon:
+        raise HTTPException(404, "Monitor not found")
+    await probe_monitor(mon)
+    db.commit()
+    return _to_dict(mon)
+
+
+@app.delete("/api/uptime/{mon_id}")
+def delete_uptime(mon_id: str, db: Session = Depends(get_db)):
+    mon = db.query(UptimeMonitorModel).filter_by(id=mon_id).first()
+    if mon:
+        db.delete(mon)
+        db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Log Explorer (Loki + Kibana style: stream, histogram, patterns)
+# ---------------------------------------------------------------------------
+@app.get("/api/logs")
+def query_logs(
+    serverId: str = "",
+    level: str = "",
+    service: str = "",
+    q: str = "",
+    db: Session = Depends(get_db),
+):
+    all_entries = db.query(LogEntryModel).order_by(LogEntryModel.ts.desc()).all()
+    services = sorted({e.service for e in all_entries})
+
+    filtered = []
+    ql = q.strip().lower()
+    for e in all_entries:
+        if serverId and e.serverId != serverId:
+            continue
+        if level and e.level != level:
+            continue
+        if service and e.service != service:
+            continue
+        if ql and ql not in e.message.lower() and ql not in e.service.lower() and ql not in e.serverName.lower():
+            continue
+        filtered.append(e)
+
+    return {
+        "entries": [_to_dict(e) for e in filtered],
+        "histogram": compute_log_histogram(filtered),
+        "patterns": compute_log_patterns(filtered),
+        "services": services,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Alert Silences (Alertmanager style)
+# ---------------------------------------------------------------------------
+class SilenceBody(BaseModel):
+    target: str
+    targetLabel: str
+    reason: str
+    durationMin: int = 60
+
+
+@app.get("/api/silences")
+def list_silences(db: Session = Depends(get_db)):
+    return [_to_dict(x) for x in db.query(AlertSilenceModel).order_by(AlertSilenceModel.startsAt.desc()).all()]
+
+
+@app.post("/api/silences")
+def create_silence(body: SilenceBody, db: Session = Depends(get_db)):
+    now = datetime.now(timezone.utc)
+    sil = AlertSilenceModel(
+        id=f"SIL-{random.randint(10, 999)}",
+        target=body.target,
+        targetLabel=body.targetLabel,
+        reason=body.reason.strip() or "Maintenance window",
+        startsAt=now.isoformat(),
+        endsAt=(now + timedelta(minutes=max(5, body.durationMin))).isoformat(),
+        createdBy="admin",
+    )
+    db.add(sil)
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="alert.silence",
+        target=sil.targetLabel,
+        decision=None,
+        detail={
+            "id": f"Alert dibungkam {body.durationMin}m pada {sil.targetLabel}: {sil.reason}",
+            "en": f"Silenced alerts for {body.durationMin}m on {sil.targetLabel}: {sil.reason}",
+        },
+        ip="192.168.1.10",
+    )
+    return _to_dict(sil)
+
+
+@app.delete("/api/silences/{silence_id}")
+def delete_silence(silence_id: str, db: Session = Depends(get_db)):
+    sil = db.query(AlertSilenceModel).filter_by(id=silence_id).first()
+    if sil:
+        label = sil.targetLabel
+        db.delete(sil)
+        db.commit()
+        append_audit(
+            db,
+            actor="admin",
+            actor_name="admin",
+            action="alert.unsilence",
+            target=label,
+            decision=None,
+            detail={"id": f"Silence {silence_id} ({label}) diakhiri", "en": f"Silence {silence_id} ({label}) expired/removed"},
+            ip="192.168.1.10",
+        )
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Real Linux Agent Protocol (VirtualBox / Proxmox / VPS)
+# ---------------------------------------------------------------------------
+@app.get("/api/agent/info")
+def agent_host_info():
+    candidates: list[str] = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in candidates:
+                candidates.append(ip)
+    except Exception:
+        pass
+    # Prefer typical LAN / VirtualBox Host-Only IPs first
+    candidates.sort(key=lambda x: (0 if x.startswith("192.168.") else (1 if x.startswith("10.") else 2), x))
+    default_host = candidates[0] if candidates else "192.168.1.3"
+    return {"defaultHost": default_host, "candidateHosts": candidates, "port": 8000}
+
+
+@app.get("/api/agent/install.sh", response_class=PlainTextResponse)
+def get_install_script():
+    return render_install_sh()
+
+
+@app.get("/api/agent/agent.py", response_class=PlainTextResponse)
+def get_agent_py():
+    return AGENT_PY_SOURCE
+
+
+@app.get("/api/agent/trigger.sh", response_class=PlainTextResponse)
+def get_trigger_script():
+    script_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "trigger_vm_test.sh")
+    )
+    if not os.path.exists(script_path):
+        raise HTTPException(404, "Trigger script not found")
+    with open(script_path, "r", encoding="utf-8") as f:
+        return f.read().replace("\r\n", "\n")
+
+
+class AgentEnrollBody(BaseModel):
+    name: str
+    hostname: str = ""
+    ip: str = "127.0.0.1"
+    os: str = "Linux"
+    env: str = "lab"
+    provider: str = "virtualbox"
+    cpuCores: int = 2
+
+
+@app.post("/api/agent/enroll")
+def real_agent_enroll(body: AgentEnrollBody, db: Session = Depends(get_db)):
+    clean_name = body.name.strip() or body.hostname.strip() or "linux-vm"
+    existing = db.query(ServerModel).filter_by(name=clean_name).first()
+    if existing:
+        srv = existing
+        srv.hostname = body.hostname or srv.hostname
+        srv.ip = body.ip or srv.ip
+        srv.os = body.os or srv.os
+        srv.env = body.env or srv.env
+        srv.provider = body.provider or srv.provider
+        srv.status = "online"
+        srv.lastSeen = now_iso()
+    else:
+        srv = ServerModel(
+            id=f"vm-{uuid.uuid4().hex[:6]}",
+            name=clean_name,
+            hostname=body.hostname or clean_name,
+            ip=body.ip,
+            os=body.os,
+            provider=body.provider,
+            env=body.env,
+            status="online",
+            location=f"Real Agent · {body.provider}",
+            agentVersion="0.1.0-py",
+            uptimeSec=0,
+            cpuCores=max(1, body.cpuCores),
+            ramTotalGb=2,
+            diskTotalGb=20,
+            metrics={"cpu": 0, "ram": 0, "disk": 0, "swap": 0, "load1": 0, "netIn": 0, "netOut": 0},
+            tags=["real-agent", body.env],
+            lastSeen=now_iso(),
+            modeOverride=None,
+            services=[{"name": "hyperview-agent", "status": "running"}],
+        )
+        db.add(srv)
+
+    token = f"hv_agt_{secrets.token_hex(16)}"
+    auth = db.query(AgentAuthModel).filter_by(serverId=srv.id).first()
+    if auth:
+        auth.agentToken = token
+        auth.isReal = True
+    else:
+        db.add(AgentAuthModel(serverId=srv.id, agentToken=token, isReal=True, latestProcesses=[], pendingCommands=[]))
+
+    db.commit()
+    append_audit(
+        db,
+        actor="agent",
+        actor_name=srv.name,
+        action="agent.enroll",
+        target=srv.name,
+        decision=None,
+        detail={"id": f"Real VM agent {srv.name} ({srv.ip}) terhubung", "en": f"Real VM agent {srv.name} ({srv.ip}) enrolled"},
+        ip=srv.ip,
+    )
+    return {"serverId": srv.id, "agentToken": token}
+
+
+def _verify_agent_token(db: Session, token: str | None) -> AgentAuthModel:
+    if not token:
+        raise HTTPException(401, "Missing X-Agent-Token")
+    auth = db.query(AgentAuthModel).filter_by(agentToken=token, isReal=True).first()
+    if not auth:
+        raise HTTPException(401, "Invalid agent token")
+    return auth
+
+
+class AgentHeartbeatBody(BaseModel):
+    serverId: str | None = None
+    hostname: str = ""
+    ip: str = ""
+    os: str = ""
+    cpuCores: int = 2
+    ramTotalGb: int = 2
+    diskTotalGb: int = 20
+    uptimeSec: int = 0
+    metrics: dict
+    services: list[dict] = []
+    processes: list[dict] = []
+    logs: list[dict] = []
+
+
+@app.post("/api/agent/heartbeat")
+async def real_agent_heartbeat(
+    body: AgentHeartbeatBody,
+    x_agent_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    auth = _verify_agent_token(db, x_agent_token)
+    srv = db.query(ServerModel).filter_by(id=auth.serverId).first()
+    if not srv:
+        raise HTTPException(404, "Server not found")
+
+    if body.hostname:
+        srv.hostname = body.hostname
+    if body.ip:
+        srv.ip = body.ip
+    if body.os:
+        srv.os = body.os
+    srv.cpuCores = max(1, body.cpuCores)
+    srv.ramTotalGb = max(1, body.ramTotalGb)
+    srv.diskTotalGb = max(1, body.diskTotalGb)
+    srv.uptimeSec = max(0, body.uptimeSec)
+    srv.metrics = body.metrics
+    srv.lastSeen = now_iso()
+    if body.services:
+        srv.services = body.services
+
+    cpu = float(body.metrics.get("cpu", 0))
+    ram = float(body.metrics.get("ram", 0))
+    srv.status = "critical" if (cpu >= 90 or ram >= 92) else ("warning" if (cpu >= 80 or ram >= 85) else "online")
+
+    auth.latestProcesses = body.processes[:15]
+
+    ts_ms = datetime.now(timezone.utc).timestamp() * 1000
+    db.add(
+        MetricSampleModel(
+            serverId=srv.id,
+            ts=ts_ms,
+            cpu=cpu,
+            ram=ram,
+            disk=float(body.metrics.get("disk", 0)),
+            swap=float(body.metrics.get("swap", 0)),
+            load1=float(body.metrics.get("load1", 0)),
+            netIn=float(body.metrics.get("netIn", 0)),
+            netOut=float(body.metrics.get("netOut", 0)),
+        )
+    )
+
+    for lg in body.logs[:15]:
+        db.add(
+            LogEntryModel(
+                id=f"LOG-{uuid.uuid4().hex[:8]}",
+                ts=now_iso(),
+                serverId=srv.id,
+                serverName=srv.name,
+                service=str(lg.get("service", "systemd"))[:64],
+                level=str(lg.get("level", "info"))[:16],
+                message=str(lg.get("message", ""))[:500],
+            )
+        )
+
+    # Evaluate enabled AlertRules respecting active silences
+    now_dt = datetime.now(timezone.utc)
+    silences = db.query(AlertSilenceModel).all()
+    is_silenced = False
+    for sil in silences:
+        if sil.target in ("all", f"env:{srv.env}", f"srv:{srv.id}"):
+            try:
+                if datetime.fromisoformat(sil.endsAt.replace("Z", "+00:00")) > now_dt:
+                    is_silenced = True
+                    break
+            except Exception:
+                pass
+
+    if not is_silenced:
+        rules = db.query(AlertRuleModel).filter_by(enabled=True).all()
+        for rule in rules:
+            if rule.scope not in ("all", srv.env, srv.id):
+                continue
+            val = float(body.metrics.get(rule.metric, 0))
+            fired = (val > rule.threshold) if rule.operator == ">" else (val < rule.threshold)
+            if fired:
+                existing_inc = (
+                    db.query(IncidentModel)
+                    .filter(
+                        IncidentModel.serverId == srv.id,
+                        IncidentModel.metric == rule.metric,
+                        IncidentModel.status.in_(["open", "investigating", "waiting_approval"]),
+                    )
+                    .first()
+                )
+                if not existing_inc:
+                    inc_id = f"INC-{random.randint(2000, 9999)}"
+                    ts = now_iso()
+                    db.add(
+                        IncidentModel(
+                            id=inc_id,
+                            serverId=srv.id,
+                            title={"id": f"{rule.name} pada {srv.name} ({val}%)", "en": f"{rule.name} on {srv.name} ({val}%)"},
+                            severity=rule.severity,
+                            status="open",
+                            metric=rule.metric,
+                            value=val,
+                            startedAt=ts,
+                            resolvedAt=None,
+                            aiSummary={"id": f"Alert {rule.name} menyala dari metrik real VM ({rule.metric}={val}).", "en": f"Alert {rule.name} fired from live VM metrics ({rule.metric}={val})."},
+                            rootCause=None,
+                            timeline=[{"at": ts, "type": "alert", "message": {"id": f"Alert {rule.name} menyala ({val})", "en": f"Alert {rule.name} fired ({val})"}}],
+                        )
+                    )
+                    await send_telegram_message(db, f"🚨 <b>{rule.name}</b> di <code>{srv.name}</code> ({srv.ip}): {rule.metric}={val}")
+
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/agent/offline")
+def real_agent_offline(
+    x_agent_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    auth = _verify_agent_token(db, x_agent_token)
+    srv = db.query(ServerModel).filter_by(id=auth.serverId).first()
+    if srv:
+        srv.status = "offline"
+        srv.uptimeSec = 0
+        m = dict(srv.metrics or {})
+        m.update({"cpu": 0, "ram": 0, "swap": 0, "load1": 0, "netIn": 0, "netOut": 0})
+        srv.metrics = m
+        db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/agent/tasks")
+def real_agent_poll_tasks(
+    x_agent_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    auth = _verify_agent_token(db, x_agent_token)
+    tasks = list(auth.pendingCommands or [])
+    if tasks:
+        auth.pendingCommands = []
+        for t in tasks:
+            job = db.query(JobModel).filter_by(id=t.get("jobId")).first()
+            if job:
+                job.status = "running"
+                job.log = list(job.log or []) + ["[agent] picked up task, executing on VM..."]
+        db.commit()
+    return {"tasks": tasks}
+
+
+class TaskResultBody(BaseModel):
+    exitCode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+@app.post("/api/agent/tasks/{job_id}/result")
+def real_agent_task_result(
+    job_id: str,
+    body: TaskResultBody,
+    x_agent_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    auth = _verify_agent_token(db, x_agent_token)
+    job = db.query(JobModel).filter_by(id=job_id, serverId=auth.serverId).first()
+    if not job:
+        raise HTTPException(404, "Job not found")
+
+    lines = list(job.log or [])
+    if body.stdout.strip():
+        lines.extend(body.stdout.strip().splitlines()[-30:])
+    if body.stderr.strip():
+        lines.extend(f"[stderr] {ln}" for ln in body.stderr.strip().splitlines()[-15:])
+    lines.append(f"[done] exit code {body.exitCode}")
+
+    job.log = lines
+    job.status = "success" if body.exitCode == 0 else "failed"
+    job.finishedAt = now_iso()
+    db.commit()
+
+    srv = db.query(ServerModel).filter_by(id=auth.serverId).first()
+    append_audit(
+        db,
+        actor="agent",
+        actor_name=srv.name if srv else auth.serverId,
+        action="job.complete",
+        target=job.id,
+        decision="ALLOW" if body.exitCode == 0 else "DENY",
+        detail={"id": f"Job {job.id} selesai di VM (exit={body.exitCode})", "en": f"Job {job.id} finished on VM (exit={body.exitCode})"},
+        ip=srv.ip if srv else None,
+    )
+    return {"ok": True, "status": job.status}
