@@ -30,7 +30,7 @@ import { EChart } from '@/components/charts/EChart'
 import { ApprovalCard } from '@/components/shared/ApprovalCard'
 import { JobLogCard } from '@/components/shared/JobLogCard'
 import { AutonomyModeBadge, PolicyDecisionBadge } from '@/components/shared/StatusBadge'
-import { getEffectiveMode, loc } from '@/lib/format'
+import { formatNumber, getEffectiveMode, loc } from '@/lib/format'
 import { useAppStore } from '@/store/useAppStore'
 import { useChatStore, type ChatToolCall } from '@/store/useChatStore'
 import { useDataStore } from '@/store/useDataStore'
@@ -129,6 +129,17 @@ export function AIConsolePanel({
   const effectiveMode = selectedServer
     ? getEffectiveMode(selectedServer, policy).mode
     : policy.globalMode
+
+  const estPromptTokens = input.trim() ? Math.max(1, Math.ceil(input.trim().length / 4)) : 0
+  const estTotalTokens = activeProvider?.hasApiKey
+    ? estPromptTokens > 0
+      ? estPromptTokens + 380
+      : 0
+    : 0
+  const sessionTokens = session.messages.reduce(
+    (sum, m) => sum + (m.usedProvider?.tokenUsage?.total ?? 0),
+    0,
+  )
 
   useEffect(() => {
     if (initialServerId) {
@@ -360,6 +371,11 @@ export function AIConsolePanel({
                     {msg.usedProvider && !msg.streaming && (
                       <div className="font-mono text-[10.5px] text-muted-foreground">
                         {msg.usedProvider.live ? 'Live' : 'Simulasi'} · {msg.usedProvider.name} / {msg.usedProvider.model}
+                        {msg.usedProvider.tokenUsage
+                          ? msg.usedProvider.tokenUsage.total > 0
+                            ? ` · ${msg.usedProvider.tokenUsage.estimated ? '~' : ''}${formatNumber(msg.usedProvider.tokenUsage.total)} tok (${formatNumber(msg.usedProvider.tokenUsage.prompt)} in / ${formatNumber(msg.usedProvider.tokenUsage.completion)} out)`
+                            : ' · 0 token AI'
+                          : ''}
                       </div>
                     )}
                   </div>
@@ -406,8 +422,15 @@ export function AIConsolePanel({
               <span className="hidden sm:inline">{t('console.send')}</span>
             </Button>
           </div>
-          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
             <span>{t('console.shortcutHint')}</span>
+            <span className="font-mono text-[10.5px] tabular-nums">
+              {estTotalTokens > 0
+                ? `${t('console.estInput')}: ~${formatNumber(estTotalTokens)} tok (${formatNumber(estPromptTokens)} + ~380 sys) · `
+                : ''}
+              {t('console.sessionTokens')}: {formatNumber(sessionTokens)} ·{' '}
+              {t('console.todayTokens')}: {formatNumber(activeProvider?.tokensToday ?? 0)} tok
+            </span>
           </div>
         </div>
       </div>

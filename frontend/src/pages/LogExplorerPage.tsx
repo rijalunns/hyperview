@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router-dom'
-import { RefreshCw, Search, TerminalSquare } from 'lucide-react'
+import { Pause, Play, RefreshCw, Search, TerminalSquare } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -42,6 +42,13 @@ export function LogExplorerPage() {
   const [level, setLevel] = useState<string>('all')
   const [service, setService] = useState<string>('all')
   const [search, setSearch] = useState('')
+  const [logRange, setLogRange] = useState<'15m' | '1h' | '6h' | '24h' | 'all'>('all')
+  const [liveTail, setLiveTail] = useState(false)
+  const [pollSec, setPollSec] = useState<number>(2)
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null)
+  const [newIds, setNewIds] = useState<Set<string>>(new Set())
+  const seenIdsRef = useRef<Set<string>>(new Set())
+  const initializedRef = useRef(false)
 
   const [entries, setEntries] = useState<LogEntry[]>([])
   const [histogram, setHistogram] = useState<LogHistogram>({ buckets: [], info: [], warn: [], error: [] })
@@ -56,19 +63,39 @@ export function LogExplorerPage() {
         level: level === 'all' ? '' : level,
         service: service === 'all' ? '' : service,
         q: search,
+        range: logRange,
       })
+      if (initializedRef.current) {
+        const fresh = new Set<string>()
+        for (const item of res.entries) {
+          if (!seenIdsRef.current.has(item.id)) fresh.add(item.id)
+        }
+        setNewIds(fresh)
+      } else {
+        initializedRef.current = true
+      }
+      seenIdsRef.current = new Set(res.entries.map((e) => e.id))
       setEntries(res.entries)
       setHistogram(res.histogram)
       setPatterns(res.patterns)
       setServices(res.services)
+      setLastUpdated(new Date().toISOString())
     } catch {
       // ignore if backend unavailable
     }
-  }, [fetchLogs, serverId, level, service, search])
+  }, [fetchLogs, serverId, level, service, search, logRange])
 
   useEffect(() => {
     void loadLogs()
   }, [loadLogs])
+
+  useEffect(() => {
+    if (!liveTail) return
+    const id = setInterval(() => {
+      void loadLogs()
+    }, pollSec * 1000)
+    return () => clearInterval(id)
+  }, [liveTail, pollSec, loadLogs])
 
   const contextIds = useMemo(() => {
     if (!contextAnchorId) return new Set<string>()
@@ -122,10 +149,56 @@ export function LogExplorerPage() {
           <h1 className="text-xl font-semibold tracking-tight">{t('logs.title')}</h1>
           <p className="text-sm text-muted-foreground">{t('logs.subtitle')}</p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => void loadLogs()}>
-          <RefreshCw className="size-3.5" />
-          {t('common.refresh')}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex rounded-lg border border-border p-0.5">
+            {(['15m', '1h', '6h', '24h', 'all'] as const).map((r) => (
+              <Button
+                key={r}
+                variant={logRange === r ? 'secondary' : 'ghost'}
+                size="xs"
+                onClick={() => setLogRange(r)}
+              >
+                {r === 'all' ? t('logs.allTime') : r}
+              </Button>
+            ))}
+          </div>
+
+          <Button
+            variant={liveTail ? 'secondary' : 'outline'}
+            size="sm"
+            onClick={() => setLiveTail((v) => !v)}
+            className="gap-1.5"
+          >
+            {liveTail ? (
+              <>
+                <span className="size-2 animate-pulse rounded-full bg-emerald-500" />
+                <Pause className="size-3.5" />
+                {t('logs.pauseTail')}
+              </>
+            ) : (
+              <>
+                <Play className="size-3.5" />
+                {t('logs.liveTail')}
+              </>
+            )}
+          </Button>
+
+          <Select value={String(pollSec)} onValueChange={(v) => setPollSec(Number(v))}>
+            <SelectTrigger className="h-8 w-20 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="2">2s</SelectItem>
+              <SelectItem value="5">5s</SelectItem>
+              <SelectItem value="10">10s</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <Button variant="outline" size="sm" onClick={() => void loadLogs()}>
+            <RefreshCw className="size-3.5" />
+            {t('common.refresh')}
+          </Button>
+        </div>
       </div>
 
       {/* Filters */}
@@ -135,7 +208,7 @@ export function LogExplorerPage() {
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={t('logs.searchPlaceholder')}
+            placeholder={t('logs.searchHint')}
             className="pl-8"
           />
         </div>
@@ -183,7 +256,55 @@ export function LogExplorerPage() {
 
       {/* Volume Histogram */}
       <Card className="shadow-none">
-        <CardContent className="p-3">
+        <CardContent className="space-y-2 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant="outline" className="font-mono text-[10px]">
+                {liveTail ? t('logs.live') : t('logs.paused')}
+              </Badge>
+              <button
+                type="button"
+                onClick={() => setLevel((cur) => (cur === 'error' ? 'all' : 'error'))}
+                className={cn(
+                  'rounded border px-1.5 py-0.5 font-mono text-[10px] transition',
+                  level === 'error'
+                    ? 'border-red-500/40 bg-red-500/10 text-red-500'
+                    : 'border-border hover:bg-muted',
+                )}
+              >
+                ERROR: {histogram.totals?.error ?? histogram.error.reduce((a, b) => a + b, 0)}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLevel((cur) => (cur === 'warn' ? 'all' : 'warn'))}
+                className={cn(
+                  'rounded border px-1.5 py-0.5 font-mono text-[10px] transition',
+                  level === 'warn'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                    : 'border-border hover:bg-muted',
+                )}
+              >
+                WARN: {histogram.totals?.warn ?? histogram.warn.reduce((a, b) => a + b, 0)}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLevel((cur) => (cur === 'info' ? 'all' : 'info'))}
+                className={cn(
+                  'rounded border px-1.5 py-0.5 font-mono text-[10px] transition',
+                  level === 'info'
+                    ? 'border-foreground/30 bg-muted text-foreground'
+                    : 'border-border hover:bg-muted',
+                )}
+              >
+                INFO: {histogram.totals?.info ?? histogram.info.reduce((a, b) => a + b, 0)}
+              </button>
+            </div>
+            {lastUpdated && (
+              <span className="font-mono text-[10px] tabular-nums">
+                {t('logs.lastUpdated')}: {formatDateTime(lastUpdated, lang)}
+              </span>
+            )}
+          </div>
           <EChart option={histogramOption} height={135} />
         </CardContent>
       </Card>
@@ -209,6 +330,7 @@ export function LogExplorerPage() {
                 entries.map((entry) => {
                   const isAnchor = contextAnchorId === entry.id
                   const isInContext = contextIds.has(entry.id)
+                  const isFresh = liveTail && newIds.has(entry.id)
                   return (
                     <div
                       key={entry.id}
@@ -218,7 +340,9 @@ export function LogExplorerPage() {
                           ? 'bg-accent'
                           : isInContext
                             ? 'bg-muted/50'
-                            : 'hover:bg-muted/30',
+                            : isFresh
+                              ? 'bg-emerald-500/5'
+                              : 'hover:bg-muted/30',
                       )}
                     >
                       <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-2.5">

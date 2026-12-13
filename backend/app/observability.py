@@ -181,10 +181,7 @@ def compute_log_patterns(entries: list) -> list[dict]:
     return out
 
 
-def compute_log_histogram(entries: list, num_buckets: int = 12) -> dict:
-    if not entries:
-        return {"buckets": [], "info": [], "warn": [], "error": []}
-
+def compute_log_histogram(entries: list, num_buckets: int = 20, range_str: str = "all") -> dict:
     parsed = []
     for e in entries:
         try:
@@ -193,13 +190,20 @@ def compute_log_histogram(entries: list, num_buckets: int = 12) -> dict:
         except Exception:
             continue
 
-    if not parsed:
-        return {"buckets": [], "info": [], "warn": [], "error": []}
+    range_secs = {"15m": 900.0, "1h": 3600.0, "6h": 21600.0, "24h": 86400.0}
+    if range_str in range_secs:
+        t_max = datetime.now(timezone.utc).timestamp()
+        span = range_secs[range_str]
+        t_min = t_max - span
+    else:
+        if not parsed:
+            return {"buckets": [], "info": [], "warn": [], "error": [], "totals": {"info": 0, "warn": 0, "error": 0, "total": 0}}
+        t_min = min(t for t, _ in parsed)
+        t_max = max(t for t, _ in parsed)
+        span = max(60.0, t_max - t_min)
 
-    t_min = min(t for t, _ in parsed)
-    t_max = max(t for t, _ in parsed)
-    span = max(60.0, t_max - t_min)
     step = span / num_buckets
+    fmt = "%H:%M:%S" if (range_str == "15m" or span <= 1200.0) else "%H:%M"
 
     buckets = []
     info = [0] * num_buckets
@@ -208,9 +212,11 @@ def compute_log_histogram(entries: list, num_buckets: int = 12) -> dict:
 
     for i in range(num_buckets):
         bt = datetime.fromtimestamp(t_min + i * step, tz=timezone.utc).astimezone()
-        buckets.append(bt.strftime("%H:%M"))
+        buckets.append(bt.strftime(fmt))
 
     for t, lvl in parsed:
+        if t < t_min or t > t_max + 1.0:
+            continue
         idx = min(num_buckets - 1, max(0, int((t - t_min) / step)))
         if lvl == "error":
             error[idx] += 1
@@ -219,7 +225,18 @@ def compute_log_histogram(entries: list, num_buckets: int = 12) -> dict:
         else:
             info[idx] += 1
 
-    return {"buckets": buckets, "info": info, "warn": warn, "error": error}
+    return {
+        "buckets": buckets,
+        "info": info,
+        "warn": warn,
+        "error": error,
+        "totals": {
+            "info": sum(info),
+            "warn": sum(warn),
+            "error": sum(error),
+            "total": len(entries),
+        },
+    }
 
 
 # ---------------------------------------------------------------------------

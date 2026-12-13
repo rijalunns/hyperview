@@ -924,9 +924,30 @@ export const notificationChannels: NotificationChannel[] = [
     config: { botToken: '7012...:AAH...x9Q', chatId: '123456789' },
     events: ['incident', 'approval', 'ai_action', 'report', 'agent_offline'],
   },
-  { id: 'ch-email', type: 'email', enabled: false, available: false, config: {}, events: [] },
-  { id: 'ch-discord', type: 'discord', enabled: false, available: false, config: {}, events: [] },
-  { id: 'ch-whatsapp', type: 'whatsapp', enabled: false, available: false, config: {}, events: [] },
+  {
+    id: 'ch-email',
+    type: 'email',
+    enabled: false,
+    available: true,
+    config: { smtpHost: 'smtp.gmail.com', smtpPort: '587', username: '', appPassword: '', toEmail: '' },
+    events: ['incident', 'agent_offline', 'report'],
+  },
+  {
+    id: 'ch-discord',
+    type: 'discord',
+    enabled: false,
+    available: true,
+    config: { webhookUrl: '', username: 'HyperView Alerts' },
+    events: ['incident', 'agent_offline', 'report'],
+  },
+  {
+    id: 'ch-whatsapp',
+    type: 'whatsapp',
+    enabled: false,
+    available: true,
+    config: { provider: 'fonnte', phone: '', apiToken: '', apiUrl: '', session: 'default' },
+    events: ['incident', 'agent_offline'],
+  },
 ]
 
 export const policySettings: PolicySettings = {

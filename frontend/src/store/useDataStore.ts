@@ -19,11 +19,14 @@ import type {
   AIProvider,
   AlertRule,
   AlertSilence,
+  AlertState,
   Approval,
   ApprovalRule,
   AuditEntry,
+  Automation,
   AutonomyMode,
   CapacityForecast,
+  ChartAnnotation,
   DashboardSummary,
   Env,
   Incident,
@@ -62,7 +65,9 @@ interface DataState {
   recipes: Recipe[]
   reports: Report[]
   alertRules: AlertRule[]
+  alertStates: AlertState[]
   alertSilences: AlertSilence[]
+  automations: Automation[]
   uptimeMonitors: UptimeMonitor[]
   forecasts: Record<string, CapacityForecast[]>
   auditLog: AuditEntry[]
@@ -133,6 +138,7 @@ interface DataState {
 
   updateNotificationChannel: (id: string, patch: Partial<NotificationChannel>) => void
   testTelegram: () => Promise<{ ok: boolean; detail: string }>
+  testNotificationChannel: (channelId: string) => Promise<{ ok: boolean; detail: string }>
 
   setGlobalMode: (mode: AutonomyMode) => void
   setEnvMode: (env: Env, mode: AutonomyMode | null) => void
@@ -144,6 +150,7 @@ interface DataState {
     seriesMap?: Record<string, SeriesPoint[]>
     processes: ProcessInfo[]
     logs: string[]
+    annotations?: ChartAnnotation[]
     forecast?: CapacityForecast[]
   }>
 
@@ -155,11 +162,35 @@ interface DataState {
   createSilence: (body: { target: string; targetLabel: string; reason: string; durationMin: number }) => Promise<AlertSilence | null>
   deleteSilence: (id: string) => Promise<void>
 
-  fetchLogs: (filters: { serverId?: string; level?: string; service?: string; q?: string }) => Promise<{
+  fetchLogs: (filters: { serverId?: string; level?: string; service?: string; q?: string; range?: string; limit?: number }) => Promise<{
     entries: LogEntry[]
     histogram: LogHistogram
     patterns: LogPattern[]
     services: string[]
+  }>
+
+  createAutomation: (body: {
+    name: string
+    description: string
+    script: string
+    targetServerId: string
+    triggerType: 'manual' | 'schedule' | 'alert' | 'log'
+    intervalMin: number
+    alertRuleId: string | null
+    logPattern?: string | null
+    cooldownMin: number
+    retryCount?: number
+    enabled: boolean
+    notifyOnRun: boolean
+  }) => Promise<Automation>
+  updateAutomation: (id: string, patch: Partial<Automation>) => Promise<void>
+  deleteAutomation: (id: string) => Promise<void>
+  runAutomation: (id: string, serverId?: string) => Promise<{
+    ok: boolean
+    decision: PolicyDecision
+    reason?: Localized | null
+    jobs: string[]
+    status?: string | null
   }>
 }
 
@@ -210,7 +241,9 @@ export const useDataStore = create<DataState>((set, get) => ({
   recipes: initialRecipes,
   reports: initialReports,
   alertRules: initialAlertRules,
+  alertStates: [],
   alertSilences: [],
+  automations: [],
   uptimeMonitors: [],
   forecasts: {},
   auditLog: initialAuditLog,
@@ -229,7 +262,9 @@ export const useDataStore = create<DataState>((set, get) => ({
         recipes: Recipe[]
         reports: Report[]
         alertRules: AlertRule[]
+        alertStates?: AlertState[]
         alertSilences?: AlertSilence[]
+        automations?: Automation[]
         uptimeMonitors?: UptimeMonitor[]
         forecasts?: Record<string, CapacityForecast[]>
         auditLog: AuditEntry[]
@@ -246,7 +281,9 @@ export const useDataStore = create<DataState>((set, get) => ({
         recipes: data.recipes,
         reports: data.reports,
         alertRules: data.alertRules,
+        alertStates: data.alertStates ?? [],
         alertSilences: data.alertSilences ?? [],
+        automations: data.automations ?? [],
         uptimeMonitors: data.uptimeMonitors ?? [],
         forecasts: data.forecasts ?? {},
         auditLog: data.auditLog,
@@ -334,8 +371,10 @@ export const useDataStore = create<DataState>((set, get) => ({
     const srv = get().servers.find((s) => s.id === serverId)
     if (!srv) return []
     const current = srv.metrics[metric]
-    const counts: Record<TimeRange, number> = { '1h': 30, '6h': 36, '24h': 48, '7d': 56 }
+    const counts: Record<TimeRange, number> = { '5m': 20, '15m': 30, '1h': 30, '6h': 36, '24h': 48, '7d': 56 }
     const stepMs: Record<TimeRange, number> = {
+      '5m': 15_000,
+      '15m': 30_000,
       '1h': 2 * 60_000,
       '6h': 10 * 60_000,
       '24h': 30 * 60_000,
@@ -1232,20 +1271,29 @@ export const useDataStore = create<DataState>((set, get) => ({
   },
 
   updateNotificationChannel: (id, patch) => {
+    set((s) => ({
+      notificationChannels: s.notificationChannels.map((c) => (c.id === id ? { ...c, ...patch } : c)),
+    }))
     if (get().backendConnected) {
       void apiFetch(`/api/notifications/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(patch),
-      }).then(() => get().bootstrap())
+      })
     }
-    set((s) => ({
-      notificationChannels: s.notificationChannels.map((c) => (c.id === id ? { ...c, ...patch } : c)),
-    }))
   },
 
   testTelegram: async () => {
     if (get().backendConnected) {
       return apiFetch<{ ok: boolean; detail: string }>('/api/notifications/telegram/test', {
+        method: 'POST',
+      })
+    }
+    return { ok: true, detail: 'Demo' }
+  },
+
+  testNotificationChannel: async (channelId) => {
+    if (get().backendConnected) {
+      return apiFetch<{ ok: boolean; detail: string }>(`/api/notifications/${channelId}/test`, {
         method: 'POST',
       })
     }
@@ -1344,6 +1392,7 @@ export const useDataStore = create<DataState>((set, get) => ({
       seriesMap?: Record<string, SeriesPoint[]>
       processes: ProcessInfo[]
       logs: string[]
+      annotations?: ChartAnnotation[]
       forecast?: CapacityForecast[]
     }>(`/api/servers/${serverId}/telemetry?range=${range}`)
   },
@@ -1405,11 +1454,54 @@ export const useDataStore = create<DataState>((set, get) => ({
     if (filters.level) qs.set('level', filters.level)
     if (filters.service) qs.set('service', filters.service)
     if (filters.q) qs.set('q', filters.q)
+    if (filters.range) qs.set('range', filters.range)
+    if (filters.limit) qs.set('limit', String(filters.limit))
     return apiFetch<{
       entries: LogEntry[]
       histogram: LogHistogram
       patterns: LogPattern[]
       services: string[]
     }>(`/api/logs?${qs.toString()}`)
+  },
+
+  createAutomation: async (body) => {
+    const created = await apiFetch<Automation>('/api/automations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+    set((s) => ({ automations: [created, ...s.automations] }))
+    return created
+  },
+
+  updateAutomation: async (id, patch) => {
+    const updated = await apiFetch<Automation>(`/api/automations/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    set((s) => ({
+      automations: s.automations.map((a) => (a.id === id ? updated : a)),
+    }))
+  },
+
+  deleteAutomation: async (id) => {
+    if (get().backendConnected) {
+      await apiFetch(`/api/automations/${id}`, { method: 'DELETE' })
+    }
+    set((s) => ({ automations: s.automations.filter((a) => a.id !== id) }))
+  },
+
+  runAutomation: async (id, serverId) => {
+    const res = await apiFetch<{
+      ok: boolean
+      decision: PolicyDecision
+      reason?: Localized | null
+      jobs: string[]
+      status?: string | null
+    }>(`/api/automations/${id}/run`, {
+      method: 'POST',
+      body: JSON.stringify(serverId ? { serverId } : {}),
+    })
+    await get().bootstrap()
+    return res
   },
 }))

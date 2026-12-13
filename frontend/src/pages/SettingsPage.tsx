@@ -5,9 +5,14 @@ import {
   Bot,
   Check,
   Cpu,
+  Eye,
+  EyeOff,
   Handshake,
   Languages,
   Loader2,
+  Mail,
+  MessageCircle,
+  MessageSquare,
   Moon,
   Pencil,
   Plus,
@@ -80,12 +85,30 @@ export function SettingsPage() {
 
   const notificationChannels = useDataStore((s) => s.notificationChannels)
   const updateNotificationChannel = useDataStore((s) => s.updateNotificationChannel)
-  const testTelegram = useDataStore((s) => s.testTelegram)
+  const testNotificationChannel = useDataStore((s) => s.testNotificationChannel)
 
   // Provider dialog state
   const [provOpen, setProvOpen] = useState(false)
   const [editingProv, setEditingProv] = useState<AIProvider | null>(null)
   const [testingId, setTestingId] = useState<string | null>(null)
+  const [testingChId, setTestingChId] = useState<string | null>(null)
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({})
+
+  const toggleSecret = (key: string) =>
+    setRevealedSecrets((prev) => ({ ...prev, [key]: !prev[key] }))
+
+  const handleTestChannel = async (channelId: string) => {
+    setTestingChId(channelId)
+    try {
+      const res = await testNotificationChannel(channelId)
+      if (res.ok) toast.success(res.detail || t('settings.testSuccess'))
+      else toast.error(res.detail)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Test failed')
+    } finally {
+      setTestingChId(null)
+    }
+  }
 
   const activeTab = searchParams.get('tab') || 'policy'
 
@@ -151,7 +174,35 @@ export function SettingsPage() {
   ]
 
   const tgChannel = notificationChannels.find((c) => c.type === 'telegram')
+  const emailChannel = notificationChannels.find((c) => c.type === 'email')
+  const whatsappChannel = notificationChannels.find((c) => c.type === 'whatsapp')
+  const discordChannel = notificationChannels.find((c) => c.type === 'discord')
   const allNotifEvents: NotificationEvent[] = ['incident', 'approval', 'ai_action', 'report', 'agent_offline']
+
+  const renderEventCheckboxes = (ch: { id: string; events: NotificationEvent[] }) => (
+    <div className="space-y-1.5 pt-1">
+      <Label className="text-xs">Events</Label>
+      <div className="flex flex-wrap gap-3">
+        {allNotifEvents.map((ev) => {
+          const checked = ch.events.includes(ev)
+          return (
+            <label key={ev} className="flex items-center gap-1.5 text-xs">
+              <Checkbox
+                checked={checked}
+                onCheckedChange={(chk) => {
+                  const next = chk
+                    ? [...ch.events, ev]
+                    : ch.events.filter((x) => x !== ev)
+                  updateNotificationChannel(ch.id, { events: next })
+                }}
+              />
+              <span>{ev}</span>
+            </label>
+          )
+        })}
+      </div>
+    </div>
+  )
 
   return (
     <div className="space-y-5">
@@ -487,7 +538,10 @@ export function SettingsPage() {
               <Card>
                 <CardHeader className="flex flex-row items-center justify-between pb-2">
                   <div>
-                    <CardTitle className="text-base">Telegram Bot</CardTitle>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <Send className="size-4 text-muted-foreground" />
+                      Telegram Bot
+                    </CardTitle>
                     <CardDescription className="text-xs">
                       Alerts, approval buttons, /stop_ai
                     </CardDescription>
@@ -500,15 +554,26 @@ export function SettingsPage() {
                 <CardContent className="space-y-3 text-xs">
                   <div className="space-y-1">
                     <Label className="text-xs">Bot Token</Label>
-                    <Input
-                      value={tgChannel.config.botToken ?? ''}
-                      onChange={(e) =>
-                        updateNotificationChannel(tgChannel.id, {
-                          config: { ...tgChannel.config, botToken: e.target.value },
-                        })
-                      }
-                      className="font-mono text-xs"
-                    />
+                    <div className="relative">
+                      <Input
+                        type={revealedSecrets.tgToken ? 'text' : 'password'}
+                        value={tgChannel.config.botToken ?? ''}
+                        onChange={(e) =>
+                          updateNotificationChannel(tgChannel.id, {
+                            config: { ...tgChannel.config, botToken: e.target.value },
+                          })
+                        }
+                        className="pr-9 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleSecret('tgToken')}
+                        className="absolute right-2.5 top-2 text-muted-foreground hover:text-foreground"
+                        aria-label="Toggle Bot Token visibility"
+                      >
+                        {revealedSecrets.tgToken ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                      </button>
+                    </div>
                   </div>
                   <div className="space-y-1">
                     <Label className="text-xs">Admin Chat ID</Label>
@@ -523,62 +588,345 @@ export function SettingsPage() {
                     />
                   </div>
 
-                  <div className="space-y-1.5 pt-1">
-                    <Label className="text-xs">Events</Label>
-                    <div className="flex flex-wrap gap-3">
-                      {allNotifEvents.map((ev) => {
-                        const checked = tgChannel.events.includes(ev)
-                        return (
-                          <label key={ev} className="flex items-center gap-1.5 text-xs">
-                            <Checkbox
-                              checked={checked}
-                              onCheckedChange={(chk) => {
-                                const next = chk
-                                  ? [...tgChannel.events, ev]
-                                  : tgChannel.events.filter((x) => x !== ev)
-                                updateNotificationChannel(tgChannel.id, { events: next })
-                              }}
-                            />
-                            <span>{ev}</span>
-                          </label>
-                        )
-                      })}
-                    </div>
-                  </div>
+                  {renderEventCheckboxes(tgChannel)}
 
                   <Button
                     size="sm"
                     variant="outline"
                     className="gap-1.5"
-                    onClick={() =>
-                      void testTelegram().then((res) => {
-                        if (res.ok) toast.success(t('reports.sentTelegram'))
-                        else toast.error(res.detail)
-                      })
-                    }
+                    disabled={testingChId === tgChannel.id}
+                    onClick={() => void handleTestChannel(tgChannel.id)}
                   >
-                    <Send className="size-3.5" />
+                    {testingChId === tgChannel.id ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Send className="size-3.5" />
+                    )}
                     {t('settings.testSend')}
                   </Button>
                 </CardContent>
               </Card>
             )}
 
-            {notificationChannels
-              .filter((c) => !c.available)
-              .map((ch) => (
-                <Card key={ch.id} className="opacity-70">
-                  <CardHeader className="flex flex-row items-center justify-between">
-                    <div>
-                      <CardTitle className="text-base capitalize">{ch.type}</CardTitle>
-                      <CardDescription className="text-xs">
-                        Plugin notifier ({ch.type})
-                      </CardDescription>
+            {emailChannel && (
+              <Card>
+                <CardHeader className="flex flex-row items-center justify-between pb-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <Mail className="size-4 text-muted-foreground" />
+                      Gmail / Email SMTP
+                    </CardTitle>
+                    <CardDescription className="text-xs">{t('settings.gmailDesc')}</CardDescription>
+                  </div>
+                  <Switch
+                    checked={emailChannel.enabled}
+                    onCheckedChange={(v) => updateNotificationChannel(emailChannel.id, { enabled: v })}
+                  />
+                </CardHeader>
+                <CardContent className="space-y-3 text-xs">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="col-span-2 space-y-1">
+                      <Label className="text-xs">SMTP Host</Label>
+                      <Input
+                        value={emailChannel.config.smtpHost ?? 'smtp.gmail.com'}
+                        onChange={(e) =>
+                          updateNotificationChannel(emailChannel.id, {
+                            config: { ...emailChannel.config, smtpHost: e.target.value },
+                          })
+                        }
+                        className="font-mono text-xs"
+                      />
                     </div>
-                    <Badge variant="secondary">{t('settings.comingSoon')}</Badge>
-                  </CardHeader>
-                </Card>
-              ))}
+                    <div className="space-y-1">
+                      <Label className="text-xs">Port</Label>
+                      <Input
+                        value={emailChannel.config.smtpPort ?? '587'}
+                        onChange={(e) =>
+                          updateNotificationChannel(emailChannel.id, {
+                            config: { ...emailChannel.config, smtpPort: e.target.value },
+                          })
+                        }
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Gmail Address</Label>
+                    <Input
+                      type="email"
+                      placeholder="admin@gmail.com"
+                      value={emailChannel.config.username ?? ''}
+                      onChange={(e) =>
+                        updateNotificationChannel(emailChannel.id, {
+                          config: { ...emailChannel.config, username: e.target.value },
+                        })
+                      }
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">App Password</Label>
+                    <div className="relative">
+                      <Input
+                        type={revealedSecrets.gmailPw ? 'text' : 'password'}
+                        placeholder="xxxx xxxx xxxx xxxx"
+                        value={emailChannel.config.appPassword ?? ''}
+                        onChange={(e) =>
+                          updateNotificationChannel(emailChannel.id, {
+                            config: { ...emailChannel.config, appPassword: e.target.value },
+                          })
+                        }
+                        className="pr-9 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleSecret('gmailPw')}
+                        className="absolute right-2.5 top-2 text-muted-foreground hover:text-foreground"
+                        aria-label="Toggle App Password visibility"
+                      >
+                        {revealedSecrets.gmailPw ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">{t('settings.gmailHint')}</p>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Recipient Email</Label>
+                    <Input
+                      type="email"
+                      placeholder="ops@yourdomain.com (blank = sender)"
+                      value={emailChannel.config.toEmail ?? ''}
+                      onChange={(e) =>
+                        updateNotificationChannel(emailChannel.id, {
+                          config: { ...emailChannel.config, toEmail: e.target.value },
+                        })
+                      }
+                      className="font-mono text-xs"
+                    />
+                  </div>
+
+                  {renderEventCheckboxes(emailChannel)}
+
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="gap-1.5"
+                    disabled={testingChId === emailChannel.id}
+                    onClick={() => void handleTestChannel(emailChannel.id)}
+                  >
+                    {testingChId === emailChannel.id ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Send className="size-3.5" />
+                    )}
+                    {t('settings.testSend')}
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
+
+            {whatsappChannel && (
+              <Card>
+                <CardHeader className="flex flex-row items-center justify-between pb-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <MessageCircle className="size-4 text-muted-foreground" />
+                      WhatsApp
+                    </CardTitle>
+                    <CardDescription className="text-xs">{t('settings.whatsappDesc')}</CardDescription>
+                  </div>
+                  <Switch
+                    checked={whatsappChannel.enabled}
+                    onCheckedChange={(v) => updateNotificationChannel(whatsappChannel.id, { enabled: v })}
+                  />
+                </CardHeader>
+                <CardContent className="space-y-3 text-xs">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <Label className="text-xs">Provider</Label>
+                      <Select
+                        value={whatsappChannel.config.provider ?? 'fonnte'}
+                        onValueChange={(v) =>
+                          updateNotificationChannel(whatsappChannel.id, {
+                            config: { ...whatsappChannel.config, provider: v },
+                          })
+                        }
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="fonnte">Fonnte</SelectItem>
+                          <SelectItem value="waha">WAHA (Self-Hosted)</SelectItem>
+                          <SelectItem value="callmebot">CallMeBot</SelectItem>
+                          <SelectItem value="webhook">Custom Webhook</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">Phone / Target</Label>
+                      <Input
+                        placeholder="6281234567890"
+                        value={whatsappChannel.config.phone ?? ''}
+                        onChange={(e) =>
+                          updateNotificationChannel(whatsappChannel.id, {
+                            config: { ...whatsappChannel.config, phone: e.target.value },
+                          })
+                        }
+                        className="h-8 font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">{t('settings.whatsappHint')}</p>
+
+                  <div className="space-y-1">
+                    <Label className="text-xs">API Token / Key</Label>
+                    <div className="relative">
+                      <Input
+                        type={revealedSecrets.waToken ? 'text' : 'password'}
+                        value={whatsappChannel.config.apiToken ?? ''}
+                        onChange={(e) =>
+                          updateNotificationChannel(whatsappChannel.id, {
+                            config: { ...whatsappChannel.config, apiToken: e.target.value },
+                          })
+                        }
+                        className="pr-9 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleSecret('waToken')}
+                        className="absolute right-2.5 top-2 text-muted-foreground hover:text-foreground"
+                        aria-label="Toggle WA Token visibility"
+                      >
+                        {revealedSecrets.waToken ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {['waha', 'webhook'].includes(whatsappChannel.config.provider ?? 'fonnte') && (
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="col-span-2 space-y-1">
+                        <Label className="text-xs">API URL</Label>
+                        <Input
+                          placeholder="http://localhost:3000"
+                          value={whatsappChannel.config.apiUrl ?? ''}
+                          onChange={(e) =>
+                            updateNotificationChannel(whatsappChannel.id, {
+                              config: { ...whatsappChannel.config, apiUrl: e.target.value },
+                            })
+                          }
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                      {(whatsappChannel.config.provider ?? 'fonnte') === 'waha' && (
+                        <div className="space-y-1">
+                          <Label className="text-xs">Session</Label>
+                          <Input
+                            value={whatsappChannel.config.session ?? 'default'}
+                            onChange={(e) =>
+                              updateNotificationChannel(whatsappChannel.id, {
+                                config: { ...whatsappChannel.config, session: e.target.value },
+                              })
+                            }
+                            className="font-mono text-xs"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {renderEventCheckboxes(whatsappChannel)}
+
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="gap-1.5"
+                    disabled={testingChId === whatsappChannel.id}
+                    onClick={() => void handleTestChannel(whatsappChannel.id)}
+                  >
+                    {testingChId === whatsappChannel.id ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Send className="size-3.5" />
+                    )}
+                    {t('settings.testSend')}
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
+
+            {discordChannel && (
+              <Card>
+                <CardHeader className="flex flex-row items-center justify-between pb-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <MessageSquare className="size-4 text-muted-foreground" />
+                      Discord Webhook
+                    </CardTitle>
+                    <CardDescription className="text-xs">{t('settings.discordDesc')}</CardDescription>
+                  </div>
+                  <Switch
+                    checked={discordChannel.enabled}
+                    onCheckedChange={(v) => updateNotificationChannel(discordChannel.id, { enabled: v })}
+                  />
+                </CardHeader>
+                <CardContent className="space-y-3 text-xs">
+                  <div className="space-y-1">
+                    <Label className="text-xs">Webhook URL</Label>
+                    <div className="relative">
+                      <Input
+                        type={revealedSecrets.discordUrl ? 'text' : 'password'}
+                        placeholder="https://discord.com/api/webhooks/..."
+                        value={discordChannel.config.webhookUrl ?? ''}
+                        onChange={(e) =>
+                          updateNotificationChannel(discordChannel.id, {
+                            config: { ...discordChannel.config, webhookUrl: e.target.value },
+                          })
+                        }
+                        className="pr-9 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleSecret('discordUrl')}
+                        className="absolute right-2.5 top-2 text-muted-foreground hover:text-foreground"
+                        aria-label="Toggle Discord Webhook visibility"
+                      >
+                        {revealedSecrets.discordUrl ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">{t('settings.discordHint')}</p>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Bot Display Name</Label>
+                    <Input
+                      value={discordChannel.config.username ?? 'HyperView Alerts'}
+                      onChange={(e) =>
+                        updateNotificationChannel(discordChannel.id, {
+                          config: { ...discordChannel.config, username: e.target.value },
+                        })
+                      }
+                      className="font-mono text-xs"
+                    />
+                  </div>
+
+                  {renderEventCheckboxes(discordChannel)}
+
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="gap-1.5"
+                    disabled={testingChId === discordChannel.id}
+                    onClick={() => void handleTestChannel(discordChannel.id)}
+                  >
+                    {testingChId === discordChannel.id ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Send className="size-3.5" />
+                    )}
+                    {t('settings.testSend')}
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
           </div>
         </TabsContent>
 

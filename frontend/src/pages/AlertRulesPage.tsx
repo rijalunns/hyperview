@@ -43,6 +43,8 @@ export function AlertRulesPage() {
 
   const servers = useDataStore((s) => s.servers)
   const alertRules = useDataStore((s) => s.alertRules)
+  const alertStates = useDataStore((s) => s.alertStates)
+  const automations = useDataStore((s) => s.automations)
   const alertSilences = useDataStore((s) => s.alertSilences)
   const toggleAlertRule = useDataStore((s) => s.toggleAlertRule)
   const toggleAlertRuleAI = useDataStore((s) => s.toggleAlertRuleAI)
@@ -92,12 +94,13 @@ export function AlertRulesPage() {
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault()
     if (!name.trim()) return
+    const parsedDur = Number(durationMin)
     upsertAlertRule({
       name: name.trim(),
       metric,
       operator,
-      threshold: Number(threshold) || 80,
-      durationMin: Number(durationMin) || 5,
+      threshold: Number.isFinite(Number(threshold)) ? Number(threshold) : 80,
+      durationMin: Number.isFinite(parsedDur) && parsedDur >= 0 ? Math.floor(parsedDur) : 0,
       severity,
       scope,
       enabled: true,
@@ -106,6 +109,24 @@ export function AlertRulesPage() {
     setOpen(false)
     setName('')
     toast.success(t('common.saved'))
+  }
+
+  const getRuleStateSummary = (ruleId: string) => {
+    const matching = alertStates.filter((s) => s.ruleId === ruleId)
+    const firing = matching.filter((s) => s.state === 'firing')
+    if (firing.length > 0) return { state: 'firing' as const, count: firing.length }
+    const pending = matching.filter((s) => s.state === 'pending')
+    if (pending.length > 0) return { state: 'pending' as const, count: pending.length }
+    const resolved = matching.filter((s) => s.state === 'resolved')
+    if (resolved.length > 0) return { state: 'resolved' as const, count: resolved.length }
+    return { state: 'ok' as const, count: 0 }
+  }
+
+  const stateBadgeClass = (st: 'ok' | 'pending' | 'firing' | 'resolved') => {
+    if (st === 'firing') return 'border-red-500/30 bg-red-500/10 text-red-500'
+    if (st === 'pending') return 'border-amber-500/30 bg-amber-500/10 text-amber-500'
+    if (st === 'resolved') return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+    return 'border-border text-muted-foreground'
   }
 
   return (
@@ -135,33 +156,56 @@ export function AlertRulesPage() {
           </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="rules" className="mt-4">
+        <TabsContent value="rules" className="mt-4 space-y-4">
           <Card>
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>{t('alerts.ruleName')}</TableHead>
                   <TableHead>{t('alerts.condition')}</TableHead>
-                  <TableHead>{t('alerts.duration')}</TableHead>
+                  <TableHead>{t('alerts.forDuration')}</TableHead>
                   <TableHead>{t('alerts.scope')}</TableHead>
                   <TableHead>Severity</TableHead>
+                  <TableHead>{t('alerts.evalState')}</TableHead>
                   <TableHead>{t('alerts.aiInvestigate')}</TableHead>
                   <TableHead>{t('common.status')}</TableHead>
                   <TableHead className="text-right">{t('common.actions')}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {alertRules.map((rule) => (
+                {alertRules.map((rule) => {
+                  const summary = getRuleStateSummary(rule.id)
+                  const linkedScripts = automations.filter(
+                    (a) => a.enabled && a.triggerType === 'alert' && a.alertRuleId === rule.id,
+                  )
+                  return (
                   <TableRow key={rule.id}>
-                    <TableCell className="font-medium">{rule.name}</TableCell>
+                    <TableCell>
+                      <div className="font-medium">{rule.name}</div>
+                      {linkedScripts.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {linkedScripts.map((sc) => (
+                            <Badge key={sc.id} variant="secondary" className="font-mono text-[10px]">
+                              Script: {sc.name}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </TableCell>
                     <TableCell className="font-mono text-xs">
                       {rule.metric} {rule.operator} {rule.threshold}
                       {['cpu', 'ram', 'disk', 'swap'].includes(rule.metric) ? '%' : ''}
                     </TableCell>
-                    <TableCell className="text-xs">{rule.durationMin}m</TableCell>
+                    <TableCell className="font-mono text-xs">{rule.durationMin}m</TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">{rule.scope}</TableCell>
                     <TableCell>
                       <SeverityBadge severity={rule.severity} />
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className={`font-mono text-[10px] uppercase ${stateBadgeClass(summary.state)}`}>
+                        {summary.state}
+                        {summary.count > 0 && summary.state !== 'resolved' ? ` (${summary.count})` : ''}
+                      </Badge>
                     </TableCell>
                     <TableCell>
                       <Switch
@@ -186,9 +230,57 @@ export function AlertRulesPage() {
                       </Button>
                     </TableCell>
                   </TableRow>
-                ))}
+                  )
+                })}
               </TableBody>
             </Table>
+          </Card>
+
+          <Card className="shadow-none">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm">{t('alerts.activeStates')}</CardTitle>
+            </CardHeader>
+            <CardContent className="p-0">
+              {alertStates.length === 0 ? (
+                <div className="p-5 text-center text-xs text-muted-foreground">
+                  {t('alerts.noActiveStates')}
+                </div>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t('alerts.ruleName')}</TableHead>
+                      <TableHead>{t('common.server')}</TableHead>
+                      <TableHead>{t('alerts.evalState')}</TableHead>
+                      <TableHead>Value</TableHead>
+                      <TableHead>{t('logs.lastUpdated')}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {alertStates.map((st) => {
+                      const rule = alertRules.find((r) => r.id === st.ruleId)
+                      const srv = servers.find((s) => s.id === st.serverId)
+                      const refTs = st.resolvedAt || st.firedAt || st.pendingSince || st.updatedAt
+                      return (
+                        <TableRow key={st.id}>
+                          <TableCell className="text-xs font-medium">{rule?.name ?? st.ruleId}</TableCell>
+                          <TableCell className="font-mono text-xs">{srv?.name ?? st.serverId}</TableCell>
+                          <TableCell>
+                            <Badge variant="outline" className={`font-mono text-[10px] uppercase ${stateBadgeClass(st.state)}`}>
+                              {st.state}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="font-mono text-xs tabular-nums">{st.lastValue}</TableCell>
+                          <TableCell className="font-mono text-xs text-muted-foreground">
+                            {formatDateTime(refTs, lang)}
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
           </Card>
         </TabsContent>
 
@@ -304,8 +396,8 @@ export function AlertRulesPage() {
 
             <div className="grid grid-cols-3 gap-2">
               <div className="space-y-1.5">
-                <Label>{t('alerts.duration')} (m)</Label>
-                <Input type="number" value={durationMin} onChange={(e) => setDurationMin(e.target.value)} />
+                <Label>{t('alerts.forDuration')} (m)</Label>
+                <Input type="number" min={0} value={durationMin} onChange={(e) => setDurationMin(e.target.value)} />
               </div>
               <div className="space-y-1.5">
                 <Label>Severity</Label>

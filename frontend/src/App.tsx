@@ -8,6 +8,7 @@ import { AIConsolePage } from '@/pages/AIConsolePage'
 import { AlertRulesPage } from '@/pages/AlertRulesPage'
 import { ApprovalsPage } from '@/pages/ApprovalsPage'
 import { AuditLogPage } from '@/pages/AuditLogPage'
+import { AutomationsPage } from '@/pages/AutomationsPage'
 import { IncidentsPage } from '@/pages/IncidentsPage'
 import { JobsPage } from '@/pages/JobsPage'
 import { LogExplorerPage } from '@/pages/LogExplorerPage'
@@ -56,6 +57,7 @@ export function App() {
               <Route path="approvals" element={<ApprovalsPage />} />
               <Route path="jobs" element={<JobsPage />} />
               <Route path="recipes" element={<RecipesPage />} />
+              <Route path="automations" element={<AutomationsPage />} />
               <Route path="reports" element={<ReportsPage />} />
               <Route path="alerts" element={<AlertRulesPage />} />
               <Route path="audit" element={<AuditLogPage />} />

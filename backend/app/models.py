@@ -123,6 +123,21 @@ class AlertRuleModel(Base):
     aiAutoInvestigate: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class AlertStateModel(Base):
+    __tablename__ = "alert_states"
+
+    id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    ruleId: Mapped[str] = mapped_column(String(32), index=True)
+    serverId: Mapped[str] = mapped_column(String(32), index=True)
+    state: Mapped[str] = mapped_column(String(16), default="ok")
+    pendingSince: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    firedAt: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resolvedAt: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lastValue: Mapped[float] = mapped_column(Float, default=0.0)
+    incidentId: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    updatedAt: Mapped[str] = mapped_column(String(64))
+
+
 class AuditEntryModel(Base):
     __tablename__ = "audit_log"
 
@@ -257,3 +272,28 @@ class MetricSampleModel(Base):
     load1: Mapped[float] = mapped_column(Float, default=0)
     netIn: Mapped[float] = mapped_column(Float, default=0)
     netOut: Mapped[float] = mapped_column(Float, default=0)
+
+
+class AutomationModel(Base):
+    __tablename__ = "automations"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str] = mapped_column(Text, default="")
+    script: Mapped[str] = mapped_column(Text)
+    targetServerId: Mapped[str] = mapped_column(String(64), default="all")
+    triggerType: Mapped[str] = mapped_column(String(24), default="manual")  # manual | schedule | alert | log
+    intervalMin: Mapped[int] = mapped_column(Integer, default=60)
+    alertRuleId: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    logPattern: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    webhookToken: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cooldownMin: Mapped[int] = mapped_column(Integer, default=15)
+    retryCount: Mapped[int] = mapped_column(Integer, default=0)
+    lastRetryAttempt: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    notifyOnRun: Mapped[bool] = mapped_column(Boolean, default=True)
+    lastRunAt: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lastStatus: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    lastJobId: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    runCount: Mapped[int] = mapped_column(Integer, default=0)
+    createdAt: Mapped[str] = mapped_column(String(64))

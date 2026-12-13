@@ -14,6 +14,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.agent_script import AGENT_PY_SOURCE, render_install_sh
@@ -24,8 +25,10 @@ from app.models import (
     AgentAuthModel,
     AlertRuleModel,
     AlertSilenceModel,
+    AlertStateModel,
     ApprovalModel,
     AuditEntryModel,
+    AutomationModel,
     ChatSessionModel,
     IncidentModel,
     JobModel,
@@ -44,18 +47,27 @@ from app.observability import (
     compute_server_forecast,
     probe_monitor,
 )
+from app.policy import match_hard_deny
 from app.security import decrypt_secret, encrypt_secret, mask_secret
 from app.seed import seed_database
 from app.services import (
     append_audit,
     approve_request,
+    dispatch_alert_notifications,
+    evaluate_log_automations,
+    evaluate_server_alerts,
+    execute_automation,
     execute_recipe,
     execute_service_action,
     get_metric_series,
     get_server_logs,
     get_server_processes,
     now_iso,
+    run_due_scheduled_automations,
+    send_discord_message,
+    send_email_message,
     send_telegram_message,
+    send_whatsapp_message,
 )
 
 load_dotenv()
@@ -67,15 +79,70 @@ CORS_ORIGINS = [
 ]
 
 
+async def _automation_scheduler_loop():
+    while True:
+        try:
+            await asyncio.sleep(30)
+            db = SessionLocal()
+            try:
+                notes = run_due_scheduled_automations(db)
+                for note in notes:
+                    await dispatch_alert_notifications(db, **note)
+            finally:
+                db.close()
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            await asyncio.sleep(5)
+
+
+def _ensure_automation_columns() -> None:
+    cols_to_add = [
+        ("logPattern", "VARCHAR(256)"),
+        ("webhookToken", "VARCHAR(64)"),
+        ("retryCount", "INTEGER DEFAULT 0"),
+        ("lastRetryAttempt", "INTEGER DEFAULT 0"),
+    ]
+    with engine.begin() as conn:
+        existing = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(automations)")).fetchall()
+        }
+        for col_name, col_type in cols_to_add:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE automations ADD COLUMN {col_name} {col_type}"))
+
+    db = SessionLocal()
+    try:
+        changed = False
+        for row in db.query(AutomationModel).all():
+            if not row.webhookToken:
+                row.webhookToken = f"hv_wh_{secrets.token_hex(8)}"
+                changed = True
+        if changed:
+            db.commit()
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    _ensure_automation_columns()
     db = SessionLocal()
     try:
         seed_database(db)
     finally:
         db.close()
-    yield
+    sched_task = asyncio.create_task(_automation_scheduler_loop())
+    try:
+        yield
+    finally:
+        sched_task.cancel()
+        try:
+            await sched_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="HyperView Control Plane API", version="0.1.0", lifespan=lifespan)
@@ -130,7 +197,9 @@ def bootstrap(db: Session = Depends(get_db)):
         "recipes": [_to_dict(x) for x in db.query(RecipeModel).all()],
         "reports": [_to_dict(x) for x in db.query(ReportModel).order_by(ReportModel.createdAt.desc()).all()],
         "alertRules": [_to_dict(x) for x in db.query(AlertRuleModel).all()],
+        "alertStates": [_to_dict(x) for x in db.query(AlertStateModel).order_by(AlertStateModel.updatedAt.desc()).all()],
         "alertSilences": [_to_dict(x) for x in db.query(AlertSilenceModel).order_by(AlertSilenceModel.startsAt.desc()).all()],
+        "automations": [_to_dict(x) for x in db.query(AutomationModel).order_by(AutomationModel.createdAt.desc()).all()],
         "uptimeMonitors": [_to_dict(x) for x in db.query(UptimeMonitorModel).all()],
         "forecasts": forecasts,
         "auditLog": [_to_dict(x) for x in db.query(AuditEntryModel).order_by(AuditEntryModel.at.desc()).limit(200).all()],
@@ -230,6 +299,7 @@ def delete_server(server_id: str, db: Session = Depends(get_db)):
         sname = srv.name
         db.query(AgentAuthModel).filter_by(serverId=server_id).delete()
         db.query(MetricSampleModel).filter_by(serverId=server_id).delete()
+        db.query(AlertStateModel).filter_by(serverId=server_id).delete()
         db.delete(srv)
         db.commit()
         append_audit(
@@ -277,15 +347,40 @@ def server_telemetry(server_id: str, metric: str = "cpu", range: str = "1h", db:
     srv = db.query(ServerModel).filter_by(id=server_id).first()
     if not srv:
         raise HTTPException(404, "Server not found")
+    range_sec_map = {
+        "5m": 300,
+        "15m": 900,
+        "1h": 3600,
+        "6h": 6 * 3600,
+        "24h": 24 * 3600,
+        "7d": 7 * 86400,
+    }
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(seconds=range_sec_map.get(range, 3600))
+
+    def _in_range(ts_str: str | None) -> bool:
+        if not ts_str:
+            return False
+        try:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt >= cutoff_dt
+        except Exception:
+            return False
+
     incs = db.query(IncidentModel).filter_by(serverId=server_id).all()
     jobs = db.query(JobModel).filter_by(serverId=server_id).all()
     annotations = []
     for inc in incs:
-        annotations.append({"at": inc.startedAt, "type": "incident", "label": inc.id})
-        if inc.resolvedAt:
-            annotations.append({"at": inc.resolvedAt, "type": "resolved", "label": f"{inc.id} resolved"})
+        if _in_range(inc.startedAt):
+            title_txt = (inc.title or {}).get("id") or (inc.title or {}).get("en") or inc.metric
+            annotations.append({"at": inc.startedAt, "type": "incident", "label": inc.id, "detail": title_txt})
+        if inc.resolvedAt and _in_range(inc.resolvedAt):
+            annotations.append({"at": inc.resolvedAt, "type": "resolved", "label": f"{inc.id} resolved", "detail": inc.metric})
     for j in jobs:
-        annotations.append({"at": j.startedAt, "type": "job", "label": j.id})
+        if _in_range(j.startedAt):
+            ann_type = "ai_action" if j.triggeredBy == "ai" else "job"
+            annotations.append({"at": j.startedAt, "type": ann_type, "label": f"{j.id} ({j.tool})", "detail": j.status})
     return {
         "series": get_metric_series(srv, metric, range, db=db),
         "seriesMap": {
@@ -554,13 +649,221 @@ def toggle_alert(rule_id: str, field: str = "enabled", db: Session = Depends(get
     return _to_dict(rule)
 
 
+@app.get("/api/alerts/states")
+def list_alert_states(db: Session = Depends(get_db)):
+    return [_to_dict(x) for x in db.query(AlertStateModel).order_by(AlertStateModel.updatedAt.desc()).all()]
+
+
 @app.delete("/api/alerts/{rule_id}")
 def delete_alert(rule_id: str, db: Session = Depends(get_db)):
     rule = db.query(AlertRuleModel).filter_by(id=rule_id).first()
     if rule:
         db.delete(rule)
-        db.commit()
+    db.query(AlertStateModel).filter_by(ruleId=rule_id).delete()
+    for auto in db.query(AutomationModel).filter_by(alertRuleId=rule_id).all():
+        auto.alertRuleId = None
+        if auto.triggerType == "alert":
+            auto.enabled = False
+    db.commit()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Non-AI Script Automations (Manual / Scheduled / Alert-Triggered)
+# ---------------------------------------------------------------------------
+class AutomationBody(BaseModel):
+    name: str
+    description: str = ""
+    script: str
+    targetServerId: str = "all"
+    triggerType: str = "manual"
+    intervalMin: int = 60
+    alertRuleId: str | None = None
+    logPattern: str | None = None
+    cooldownMin: int = 15
+    retryCount: int = 0
+    enabled: bool = True
+    notifyOnRun: bool = True
+
+
+class AutomationPatchBody(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    script: str | None = None
+    targetServerId: str | None = None
+    triggerType: str | None = None
+    intervalMin: int | None = None
+    alertRuleId: str | None = None
+    logPattern: str | None = None
+    cooldownMin: int | None = None
+    retryCount: int | None = None
+    enabled: bool | None = None
+    notifyOnRun: bool | None = None
+
+
+class AutomationRunBody(BaseModel):
+    serverId: str | None = None
+
+
+class AutomationValidateBody(BaseModel):
+    script: str
+
+
+@app.get("/api/automations")
+def list_automations(db: Session = Depends(get_db)):
+    return [_to_dict(x) for x in db.query(AutomationModel).order_by(AutomationModel.createdAt.desc()).all()]
+
+
+@app.post("/api/automations/validate")
+def validate_automation_script(body: AutomationValidateBody):
+    denied = match_hard_deny(body.script)
+    return {"safe": denied is None, "blockedReason": denied}
+
+
+@app.post("/api/automations")
+def create_automation(body: AutomationBody, db: Session = Depends(get_db)):
+    denied = match_hard_deny(body.script)
+    if denied:
+        raise HTTPException(400, f"Blocked by Hard-Deny Guardrail: {denied['en']} / {denied['id']}")
+    trig = body.triggerType if body.triggerType in ("manual", "schedule", "alert", "log") else "manual"
+    auto = AutomationModel(
+        id=f"AUTO-{random.randint(100, 9999)}",
+        name=body.name.strip() or "Custom Script",
+        description=body.description.strip(),
+        script=body.script.strip(),
+        targetServerId=body.targetServerId.strip() or "all",
+        triggerType=trig,
+        intervalMin=max(1, body.intervalMin),
+        alertRuleId=body.alertRuleId if trig == "alert" else None,
+        logPattern=(body.logPattern.strip() if trig == "log" and body.logPattern else None),
+        webhookToken=f"hv_wh_{secrets.token_hex(8)}",
+        cooldownMin=max(1, body.cooldownMin),
+        retryCount=max(0, min(3, body.retryCount)),
+        lastRetryAttempt=0,
+        enabled=body.enabled,
+        notifyOnRun=body.notifyOnRun,
+        lastRunAt=None,
+        lastStatus=None,
+        lastJobId=None,
+        runCount=0,
+        createdAt=now_iso(),
+    )
+    db.add(auto)
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="automation.create",
+        target=auto.name,
+        decision="ALLOW",
+        detail={"id": f"Membuat script otomatisasi '{auto.name}' ({auto.triggerType})", "en": f"Created script automation '{auto.name}' ({auto.triggerType})"},
+        ip="192.168.1.10",
+    )
+    return _to_dict(auto)
+
+
+@app.patch("/api/automations/{auto_id}")
+def update_automation(auto_id: str, body: AutomationPatchBody, db: Session = Depends(get_db)):
+    auto = db.query(AutomationModel).filter_by(id=auto_id).first()
+    if not auto:
+        raise HTTPException(404, "Automation not found")
+    data = body.model_dump(exclude_unset=True)
+    if "script" in data and data["script"] is not None:
+        denied = match_hard_deny(data["script"])
+        if denied:
+            raise HTTPException(400, f"Blocked by Hard-Deny Guardrail: {denied['en']} / {denied['id']}")
+    for k, v in data.items():
+        if k == "intervalMin" and v is not None:
+            v = max(1, int(v))
+        elif k == "cooldownMin" and v is not None:
+            v = max(1, int(v))
+        elif k == "retryCount" and v is not None:
+            v = max(0, min(3, int(v)))
+        elif k == "logPattern" and isinstance(v, str):
+            v = v.strip() or None
+        setattr(auto, k, v)
+    db.commit()
+    db.refresh(auto)
+    return _to_dict(auto)
+
+
+@app.delete("/api/automations/{auto_id}")
+def delete_automation(auto_id: str, db: Session = Depends(get_db)):
+    auto = db.query(AutomationModel).filter_by(id=auto_id).first()
+    if auto:
+        name = auto.name
+        db.delete(auto)
+        db.commit()
+        append_audit(
+            db,
+            actor="admin",
+            actor_name="admin",
+            action="automation.delete",
+            target=name,
+            decision=None,
+            detail={"id": f"Menghapus script otomatisasi '{name}'", "en": f"Deleted script automation '{name}'"},
+            ip="192.168.1.10",
+        )
+    return {"ok": True}
+
+
+@app.post("/api/automations/{auto_id}/run")
+async def run_automation_endpoint(auto_id: str, body: AutomationRunBody = AutomationRunBody(), db: Session = Depends(get_db)):
+    auto = db.query(AutomationModel).filter_by(id=auto_id).first()
+    if not auto:
+        raise HTTPException(404, "Automation not found")
+    res = execute_automation(
+        db,
+        auto,
+        override_server_id=body.serverId,
+        triggered_by="admin",
+    )
+    for note in res.get("notifications") or []:
+        await dispatch_alert_notifications(db, **note)
+    return {
+        "ok": res["ok"],
+        "decision": res["decision"],
+        "reason": res.get("reason"),
+        "jobs": res.get("jobs", []),
+        "status": res.get("status"),
+        "automation": _to_dict(auto),
+    }
+
+
+@app.post("/api/automations/{auto_id}/webhook")
+async def webhook_automation_endpoint(
+    auto_id: str,
+    token: str = "",
+    x_webhook_token: str | None = Header(default=None),
+    body: AutomationRunBody | None = None,
+    db: Session = Depends(get_db),
+):
+    auto = db.query(AutomationModel).filter_by(id=auto_id).first()
+    if not auto:
+        raise HTTPException(404, "Automation not found")
+    provided = (x_webhook_token or token or "").strip()
+    expected = (auto.webhookToken or "").strip()
+    if not expected or not provided or not secrets.compare_digest(provided, expected):
+        raise HTTPException(401, "Invalid webhook token")
+    if not auto.enabled:
+        raise HTTPException(403, "Automation is disabled")
+
+    res = execute_automation(
+        db,
+        auto,
+        override_server_id=body.serverId if body else None,
+        triggered_by="webhook",
+    )
+    for note in res.get("notifications") or []:
+        await dispatch_alert_notifications(db, **note)
+    return {
+        "ok": res["ok"],
+        "decision": res["decision"],
+        "reason": res.get("reason"),
+        "jobs": res.get("jobs", []),
+        "status": res.get("status"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -786,6 +1089,76 @@ async def test_telegram(db: Session = Depends(get_db)):
     return {"ok": ok, "detail": msg}
 
 
+@app.post("/api/notifications/{channel_id}/test")
+async def test_notification_channel(channel_id: str, db: Session = Depends(get_db)):
+    ch = (
+        db.query(NotificationChannelModel).filter_by(id=channel_id).first()
+        or db.query(NotificationChannelModel).filter_by(type=channel_id).first()
+    )
+    if not ch:
+        raise HTTPException(404, "Notification channel not found")
+    if not ch.enabled:
+        return {"ok": False, "detail": f"Channel {ch.type} is disabled — enable toggle first", "channel": ch.type}
+
+    if ch.type == "telegram":
+        ok, detail = await send_telegram_message(
+            db,
+            "✅ <b>HyperView</b>: Tes notifikasi Telegram berhasil terhubung!",
+        )
+    elif ch.type == "discord":
+        ok, detail = await send_discord_message(
+            db,
+            title="HyperView Test Alert",
+            message="Tes notifikasi Discord Webhook dari HyperView berhasil terhubung.",
+            severity="resolved",
+        )
+    elif ch.type == "email":
+        ok, detail = await send_email_message(
+            db,
+            subject="[HyperView] Tes Notifikasi Gmail / SMTP",
+            body_text="Tes notifikasi Gmail SMTP dari HyperView berhasil terhubung.",
+            body_html="<p><strong>HyperView</strong>: Tes notifikasi Gmail SMTP berhasil terhubung.</p>",
+        )
+    elif ch.type == "whatsapp":
+        ok, detail = await send_whatsapp_message(
+            db,
+            title="HyperView Test Alert",
+            message="Tes notifikasi WhatsApp dari HyperView berhasil terhubung.",
+        )
+    else:
+        return {"ok": False, "detail": f"Unsupported channel type: {ch.type}", "channel": ch.type}
+
+    append_audit(
+        db,
+        actor="admin",
+        actor_name="admin",
+        action="notification.test",
+        target=ch.type,
+        decision="ALLOW" if ok else "DENY",
+        detail={"id": f"Tes notifikasi {ch.type}: {detail}", "en": f"Test notification {ch.type}: {detail}"},
+        ip="192.168.1.10",
+    )
+    return {"ok": ok, "detail": detail, "channel": ch.type}
+
+
+@app.post("/api/reports/{report_id}/send")
+async def send_report_channels(report_id: str, db: Session = Depends(get_db)):
+    rpt = db.query(ReportModel).filter_by(id=report_id).first()
+    if not rpt:
+        raise HTTPException(404, "Report not found")
+    title = (rpt.title or {}).get("id", report_id)
+    summary = (rpt.summary or {}).get("id", "")
+    results = await dispatch_alert_notifications(
+        db,
+        event="report",
+        title=title,
+        message=summary,
+        html=f"📊 <b>{title}</b>\n{summary}",
+        severity="info",
+    )
+    return {"ok": any(v.get("ok") for v in results.values()), "results": results}
+
+
 @app.post("/api/reports/{report_id}/send-telegram")
 async def send_report_telegram(report_id: str, db: Session = Depends(get_db)):
     rpt = db.query(ReportModel).filter_by(id=report_id).first()
@@ -1008,27 +1381,62 @@ def query_logs(
     level: str = "",
     service: str = "",
     q: str = "",
+    range: str = "all",
+    limit: int = 250,
     db: Session = Depends(get_db),
 ):
     all_entries = db.query(LogEntryModel).order_by(LogEntryModel.ts.desc()).all()
     services = sorted({e.service for e in all_entries})
 
+    range_secs = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400}
+    cutoff_dt = (
+        datetime.now(timezone.utc) - timedelta(seconds=range_secs[range])
+        if range in range_secs
+        else None
+    )
+
+    q_level = ""
+    q_service = ""
+    free_terms: list[str] = []
+    for tok in q.strip().split():
+        low_tok = tok.lower()
+        if low_tok.startswith("level:") and len(low_tok) > 6:
+            q_level = low_tok[6:]
+        elif low_tok.startswith("service:") and len(low_tok) > 8:
+            q_service = low_tok[8:]
+        else:
+            free_terms.append(low_tok)
+
+    eff_level = level.strip().lower() or q_level
+    eff_service = service.strip().lower() or q_service
+
     filtered = []
-    ql = q.strip().lower()
     for e in all_entries:
+        if cutoff_dt is not None:
+            try:
+                edt = datetime.fromisoformat(e.ts.replace("Z", "+00:00"))
+                if edt.tzinfo is None:
+                    edt = edt.replace(tzinfo=timezone.utc)
+                if edt < cutoff_dt:
+                    continue
+            except Exception:
+                pass
         if serverId and e.serverId != serverId:
             continue
-        if level and e.level != level:
+        if eff_level and e.level.lower() != eff_level:
             continue
-        if service and e.service != service:
+        if eff_service and eff_service not in e.service.lower():
             continue
-        if ql and ql not in e.message.lower() and ql not in e.service.lower() and ql not in e.serverName.lower():
-            continue
+        if free_terms:
+            hay = f"{e.message} {e.service} {e.serverName}".lower()
+            if not all(term in hay for term in free_terms):
+                continue
         filtered.append(e)
 
+    capped = filtered[: max(1, min(limit, 1000))]
     return {
-        "entries": [_to_dict(e) for e in filtered],
-        "histogram": compute_log_histogram(filtered),
+        "entries": [_to_dict(e) for e in capped],
+        "histogram": compute_log_histogram(filtered, num_buckets=20, range_str=range),
         "patterns": compute_log_patterns(filtered),
         "services": services,
     }
@@ -1293,63 +1701,18 @@ async def real_agent_heartbeat(
             )
         )
 
-    # Evaluate enabled AlertRules respecting active silences
-    now_dt = datetime.now(timezone.utc)
-    silences = db.query(AlertSilenceModel).all()
-    is_silenced = False
-    for sil in silences:
-        if sil.target in ("all", f"env:{srv.env}", f"srv:{srv.id}"):
-            try:
-                if datetime.fromisoformat(sil.endsAt.replace("Z", "+00:00")) > now_dt:
-                    is_silenced = True
-                    break
-            except Exception:
-                pass
-
-    if not is_silenced:
-        rules = db.query(AlertRuleModel).filter_by(enabled=True).all()
-        for rule in rules:
-            if rule.scope not in ("all", srv.env, srv.id):
-                continue
-            val = float(body.metrics.get(rule.metric, 0))
-            fired = (val > rule.threshold) if rule.operator == ">" else (val < rule.threshold)
-            if fired:
-                existing_inc = (
-                    db.query(IncidentModel)
-                    .filter(
-                        IncidentModel.serverId == srv.id,
-                        IncidentModel.metric == rule.metric,
-                        IncidentModel.status.in_(["open", "investigating", "waiting_approval"]),
-                    )
-                    .first()
-                )
-                if not existing_inc:
-                    inc_id = f"INC-{random.randint(2000, 9999)}"
-                    ts = now_iso()
-                    db.add(
-                        IncidentModel(
-                            id=inc_id,
-                            serverId=srv.id,
-                            title={"id": f"{rule.name} pada {srv.name} ({val}%)", "en": f"{rule.name} on {srv.name} ({val}%)"},
-                            severity=rule.severity,
-                            status="open",
-                            metric=rule.metric,
-                            value=val,
-                            startedAt=ts,
-                            resolvedAt=None,
-                            aiSummary={"id": f"Alert {rule.name} menyala dari metrik real VM ({rule.metric}={val}).", "en": f"Alert {rule.name} fired from live VM metrics ({rule.metric}={val})."},
-                            rootCause=None,
-                            timeline=[{"at": ts, "type": "alert", "message": {"id": f"Alert {rule.name} menyala ({val})", "en": f"Alert {rule.name} fired ({val})"}}],
-                        )
-                    )
-                    await send_telegram_message(db, f"🚨 <b>{rule.name}</b> di <code>{srv.name}</code> ({srv.ip}): {rule.metric}={val}")
+    # Evaluate enabled AlertRules & Log-Pattern Script Automations
+    alert_notes = evaluate_server_alerts(db, srv, body.metrics)
+    log_auto_notes = evaluate_log_automations(db, srv, body.logs[:15]) if body.logs else []
 
     db.commit()
+    for note in alert_notes + log_auto_notes:
+        await dispatch_alert_notifications(db, **note)
     return {"ok": True}
 
 
 @app.post("/api/agent/offline")
-def real_agent_offline(
+async def real_agent_offline(
     x_agent_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
@@ -1362,6 +1725,14 @@ def real_agent_offline(
         m.update({"cpu": 0, "ram": 0, "swap": 0, "load1": 0, "netIn": 0, "netOut": 0})
         srv.metrics = m
         db.commit()
+        await dispatch_alert_notifications(
+            db,
+            event="agent_offline",
+            title=f"[OFFLINE] {srv.name}",
+            message=f"Server {srv.name} ({srv.ip}) terdeteksi offline / shutdown.",
+            html=f"⚠️ <b>[OFFLINE] {srv.name}</b>\nIP: <code>{srv.ip}</code>\nAgent dimatikan atau tidak terjangkau.",
+            severity="warning",
+        )
     return {"ok": True}
 
 
@@ -1390,7 +1761,7 @@ class TaskResultBody(BaseModel):
 
 
 @app.post("/api/agent/tasks/{job_id}/result")
-def real_agent_task_result(
+async def real_agent_task_result(
     job_id: str,
     body: TaskResultBody,
     x_agent_token: str | None = Header(default=None),
@@ -1411,6 +1782,43 @@ def real_agent_task_result(
     job.log = lines
     job.status = "success" if body.exitCode == 0 else "failed"
     job.finishedAt = now_iso()
+
+    linked_auto = db.query(AutomationModel).filter_by(lastJobId=job.id).first()
+    retry_notes: list[dict] = []
+    if linked_auto:
+        if job.status == "failed" and (linked_auto.lastRetryAttempt or 0) < (linked_auto.retryCount or 0):
+            linked_auto.lastRetryAttempt = (linked_auto.lastRetryAttempt or 0) + 1
+            retry_res = execute_automation(
+                db,
+                linked_auto,
+                override_server_id=auth.serverId,
+                triggered_by="automation",
+                is_retry=True,
+            )
+            if linked_auto.notifyOnRun and retry_res.get("jobs"):
+                retry_notes.append(
+                    {
+                        "event": "incident",
+                        "title": f"[SCRIPT RETRY {linked_auto.lastRetryAttempt}/{linked_auto.retryCount}] {linked_auto.name}",
+                        "message": f"Job {job.id} gagal (exit={body.exitCode}), mencoba ulang otomatis → {retry_res['jobs'][0]}",
+                        "html": f"🔄 <b>[RETRY {linked_auto.lastRetryAttempt}/{linked_auto.retryCount}] {linked_auto.name}</b>\nJob <code>{job.id}</code> gagal (exit={body.exitCode}), antre ulang → <code>{retry_res['jobs'][0]}</code>",
+                        "severity": "warning",
+                    }
+                )
+        else:
+            linked_auto.lastStatus = job.status
+            linked_auto.lastRetryAttempt = 0
+            if job.status == "failed" and linked_auto.notifyOnRun:
+                retry_notes.append(
+                    {
+                        "event": "incident",
+                        "title": f"[SCRIPT FAILED] {linked_auto.name}",
+                        "message": f"Job {job.id} gagal (exit={body.exitCode}).\n{(body.stderr or body.stdout)[-300:]}",
+                        "html": f"❌ <b>[SCRIPT FAILED] {linked_auto.name}</b>\nJob <code>{job.id}</code> selesai dengan exit code <code>{body.exitCode}</code>.",
+                        "severity": "warning",
+                    }
+                )
+
     db.commit()
 
     srv = db.query(ServerModel).filter_by(id=auth.serverId).first()
@@ -1424,4 +1832,6 @@ def real_agent_task_result(
         detail={"id": f"Job {job.id} selesai di VM (exit={body.exitCode})", "en": f"Job {job.id} finished on VM (exit={body.exitCode})"},
         ip=srv.ip if srv else None,
     )
+    for note in retry_notes:
+        await dispatch_alert_notifications(db, **note)
     return {"ok": True, "status": job.status}

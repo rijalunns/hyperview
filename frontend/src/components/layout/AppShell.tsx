@@ -25,6 +25,7 @@ import {
   Sun,
   Terminal,
   TerminalSquare,
+  Workflow,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -137,6 +138,7 @@ export function AppShell() {
         { to: '/approvals', labelKey: 'nav.approvals', icon: CheckSquare, badge: pendingApprovalsCount },
         { to: '/jobs', labelKey: 'nav.jobs', icon: Terminal },
         { to: '/recipes', labelKey: 'nav.recipes', icon: BookOpen },
+        { to: '/automations', labelKey: 'nav.automations', icon: Workflow },
         { to: '/reports', labelKey: 'nav.reports', icon: FileBarChart2 },
       ],
     },

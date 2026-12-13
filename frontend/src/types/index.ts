@@ -57,7 +57,7 @@ export interface ProcessInfo {
 }
 
 export type MetricKey = 'cpu' | 'ram' | 'disk' | 'swap' | 'load1' | 'netIn' | 'netOut'
-export type TimeRange = '1h' | '6h' | '24h' | '7d'
+export type TimeRange = '5m' | '15m' | '1h' | '6h' | '24h' | '7d'
 export type SeriesPoint = [number, number] // [timestamp ms, value]
 
 export type IncidentStatus = 'open' | 'investigating' | 'waiting_approval' | 'resolved' | 'ignored'
@@ -111,7 +111,7 @@ export interface Job {
   kind: 'action' | 'recipe' | 'script'
   tool: string
   status: JobStatus
-  triggeredBy: 'ai' | 'admin'
+  triggeredBy: 'ai' | 'admin' | 'automation' | 'schedule' | 'webhook'
   approvalId: string | null
   startedAt: string
   finishedAt: string | null
@@ -165,10 +165,23 @@ export interface AlertRule {
   aiAutoInvestigate: boolean
 }
 
+export interface AlertState {
+  id: string
+  ruleId: string
+  serverId: string
+  state: 'ok' | 'pending' | 'firing' | 'resolved'
+  pendingSince: string | null
+  firedAt: string | null
+  resolvedAt: string | null
+  lastValue: number
+  incidentId: string | null
+  updatedAt: string
+}
+
 export interface AuditEntry {
   id: string
   at: string
-  actor: 'admin' | 'ai' | 'system' | 'agent'
+  actor: 'admin' | 'ai' | 'system' | 'agent' | 'automation' | 'schedule' | 'webhook'
   actorName: string
   action: string
   target: string
@@ -290,6 +303,7 @@ export interface LogHistogram {
   info: number[]
   warn: number[]
   error: number[]
+  totals?: { info: number; warn: number; error: number; total: number }
 }
 
 export interface CapacityForecast {
@@ -303,6 +317,32 @@ export interface CapacityForecast {
 
 export interface ChartAnnotation {
   at: string
-  type: 'incident' | 'job' | 'resolved'
+  type: 'incident' | 'job' | 'ai_action' | 'resolved'
   label: string
+  detail?: string
+}
+
+export type AutomationTriggerType = 'manual' | 'schedule' | 'alert' | 'log'
+
+export interface Automation {
+  id: string
+  name: string
+  description: string
+  script: string
+  targetServerId: string
+  triggerType: AutomationTriggerType
+  intervalMin: number
+  alertRuleId: string | null
+  logPattern: string | null
+  webhookToken: string | null
+  cooldownMin: number
+  retryCount: number
+  lastRetryAttempt?: number
+  enabled: boolean
+  notifyOnRun: boolean
+  lastRunAt: string | null
+  lastStatus: string | null
+  lastJobId: string | null
+  runCount: number
+  createdAt: string
 }

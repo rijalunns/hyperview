@@ -1,13 +1,22 @@
+import asyncio
 import math
 import random
+import re
+import smtplib
+import ssl
 import uuid
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 import httpx
 from sqlalchemy.orm import Session
 from app.models import (
     AgentAuthModel,
+    AlertRuleModel,
+    AlertSilenceModel,
+    AlertStateModel,
     ApprovalModel,
     AuditEntryModel,
+    AutomationModel,
     IncidentModel,
     JobModel,
     LogEntryModel,
@@ -17,7 +26,7 @@ from app.models import (
     RecipeModel,
     ServerModel,
 )
-from app.policy import evaluate_policy
+from app.policy import evaluate_policy, match_hard_deny
 
 
 async def send_telegram_message(db: Session, text: str) -> tuple[bool, str]:
@@ -39,6 +48,238 @@ async def send_telegram_message(db: Session, text: str) -> tuple[bool, str]:
         return True, "Sent"
     except Exception as e:
         return False, str(e)
+
+
+async def send_discord_message(
+    db: Session,
+    *,
+    title: str,
+    message: str,
+    severity: str = "info",
+) -> tuple[bool, str]:
+    ch = db.query(NotificationChannelModel).filter_by(type="discord").first()
+    if not ch or not ch.enabled:
+        return False, "Discord channel disabled"
+    cfg = ch.config or {}
+    webhook_url = str(cfg.get("webhookUrl", "")).strip()
+    if not webhook_url.startswith(("http://", "https://")):
+        return False, "Invalid or empty Discord Webhook URL"
+    username = str(cfg.get("username", "")).strip() or "HyperView Alerts"
+    color_map = {
+        "critical": 0xC25555,
+        "warning": 0xC58B3B,
+        "resolved": 0x4D8B7D,
+        "info": 0x4F7CAC,
+    }
+    payload = {
+        "username": username,
+        "embeds": [
+            {
+                "title": title[:256],
+                "description": message[:4000],
+                "color": color_map.get(severity, 0x4F7CAC),
+                "footer": {"text": "HyperView Monitoring"},
+            }
+        ],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.post(webhook_url, json=payload)
+            res.raise_for_status()
+        return True, "Sent to Discord"
+    except Exception as e:
+        return False, str(e)
+
+
+def _send_smtp_sync(
+    *,
+    smtp_host: str,
+    smtp_port: int,
+    username: str,
+    app_password: str,
+    to_email: str,
+    subject: str,
+    body_text: str,
+    body_html: str | None = None,
+) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = username
+    msg["To"] = to_email
+    msg.set_content(body_text)
+    if body_html:
+        msg.add_alternative(body_html, subtype="html")
+
+    clean_pw = app_password.replace(" ", "")
+    if smtp_port == 465:
+        ctx = ssl.create_default_context()
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15, context=ctx) as server:
+            server.login(username, clean_pw)
+            server.send_message(msg)
+    else:
+        ctx = ssl.create_default_context()
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            server.ehlo()
+            server.starttls(context=ctx)
+            server.ehlo()
+            server.login(username, clean_pw)
+            server.send_message(msg)
+
+
+async def send_email_message(
+    db: Session,
+    *,
+    subject: str,
+    body_text: str,
+    body_html: str | None = None,
+) -> tuple[bool, str]:
+    ch = db.query(NotificationChannelModel).filter_by(type="email").first()
+    if not ch or not ch.enabled:
+        return False, "Gmail/Email channel disabled"
+    cfg = ch.config or {}
+    smtp_host = str(cfg.get("smtpHost", "")).strip() or "smtp.gmail.com"
+    try:
+        smtp_port = int(cfg.get("smtpPort") or 587)
+    except ValueError:
+        smtp_port = 587
+    username = str(cfg.get("username", "")).strip()
+    app_password = str(cfg.get("appPassword", "")).strip()
+    to_email = str(cfg.get("toEmail", "")).strip() or username
+    if not username or not app_password:
+        return False, "Gmail address and App Password are required"
+    try:
+        await asyncio.to_thread(
+            _send_smtp_sync,
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            username=username,
+            app_password=app_password,
+            to_email=to_email,
+            subject=subject,
+            body_text=body_text,
+            body_html=body_html,
+        )
+        return True, f"Sent to {to_email}"
+    except Exception as e:
+        return False, str(e)
+
+
+async def send_whatsapp_message(
+    db: Session,
+    *,
+    title: str,
+    message: str,
+) -> tuple[bool, str]:
+    ch = db.query(NotificationChannelModel).filter_by(type="whatsapp").first()
+    if not ch or not ch.enabled:
+        return False, "WhatsApp channel disabled"
+    cfg = ch.config or {}
+    provider = str(cfg.get("provider", "fonnte")).strip().lower()
+    phone = str(cfg.get("phone", "")).strip().replace(" ", "").lstrip("+")
+    token = str(cfg.get("apiToken", "")).strip()
+    api_url = str(cfg.get("apiUrl", "")).strip()
+    session_name = str(cfg.get("session", "")).strip() or "default"
+    if not phone:
+        return False, "Destination WhatsApp number is required"
+
+    full_text = f"*{title}*\n{message}"
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            if provider == "fonnte":
+                if not token:
+                    return False, "Fonnte API Token is required"
+                res = await client.post(
+                    "https://api.fonnte.com/send",
+                    headers={"Authorization": token},
+                    data={"target": phone, "message": full_text},
+                )
+                res.raise_for_status()
+                data = res.json() if "application/json" in (res.headers.get("content-type") or "").lower() else {}
+                if isinstance(data, dict) and data.get("status") is False:
+                    return False, str(data.get("reason") or "Fonnte rejected message")
+            elif provider == "waha":
+                base = (api_url or "http://localhost:3000").rstrip("/")
+                headers = {"Content-Type": "application/json"}
+                if token:
+                    headers["X-Api-Key"] = token
+                chat_id = phone if "@" in phone else f"{phone}@c.us"
+                res = await client.post(
+                    f"{base}/api/sendText",
+                    headers=headers,
+                    json={"session": session_name, "chatId": chat_id, "text": full_text},
+                )
+                res.raise_for_status()
+            elif provider == "callmebot":
+                if not token:
+                    return False, "CallMeBot API Key is required"
+                res = await client.get(
+                    "https://api.callmebot.com/whatsapp.php",
+                    params={"phone": phone, "text": full_text, "apikey": token},
+                )
+                res.raise_for_status()
+            elif provider == "webhook":
+                if not api_url.startswith(("http://", "https://")):
+                    return False, "WhatsApp Webhook URL must start with http:// or https://"
+                headers = {"Content-Type": "application/json"}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                res = await client.post(
+                    api_url,
+                    headers=headers,
+                    json={"to": phone, "title": title, "message": message, "text": full_text},
+                )
+                res.raise_for_status()
+            else:
+                return False, f"Unsupported WhatsApp provider: {provider}"
+        return True, f"Sent via WhatsApp ({provider})"
+    except Exception as e:
+        return False, str(e)
+
+
+async def dispatch_alert_notifications(
+    db: Session,
+    *,
+    event: str,
+    title: str,
+    message: str,
+    html: str | None = None,
+    severity: str = "info",
+) -> dict[str, dict]:
+    channels = (
+        db.query(NotificationChannelModel)
+        .filter_by(enabled=True, available=True)
+        .all()
+    )
+    results: dict[str, dict] = {}
+    tg_text = html or f"<b>{title}</b>\n{message}"
+    email_html = (
+        f"<div style='font-family:sans-serif;line-height:1.5'><h3>{title}</h3>"
+        f"<pre style='font-family:monospace;white-space:pre-wrap'>{message}</pre></div>"
+    )
+    for ch in channels:
+        events = list(ch.events or [])
+        if events and event not in events:
+            continue
+        try:
+            if ch.type == "telegram":
+                ok, detail = await send_telegram_message(db, tg_text)
+            elif ch.type == "discord":
+                ok, detail = await send_discord_message(db, title=title, message=message, severity=severity)
+            elif ch.type == "email":
+                ok, detail = await send_email_message(
+                    db,
+                    subject=f"[HyperView] {title}",
+                    body_text=message,
+                    body_html=email_html,
+                )
+            elif ch.type == "whatsapp":
+                ok, detail = await send_whatsapp_message(db, title=title, message=message)
+            else:
+                continue
+        except Exception as e:
+            ok, detail = False, str(e)
+        results[ch.type] = {"ok": ok, "detail": detail}
+    return results
 
 
 def _recipe_shell_command(recipe_id: str, params: dict) -> str:
@@ -98,8 +339,592 @@ def _queue_real_agent_job(
     return job
 
 
+# ---------------------------------------------------------------------------
+# Non-AI Script Automation Engine (0 AI Tokens)
+# ---------------------------------------------------------------------------
+def _resolve_automation_targets(
+    db: Session,
+    target: str,
+    override_server_id: str | None = None,
+    *,
+    online_only: bool = True,
+) -> list[ServerModel]:
+    if override_server_id:
+        srv = db.query(ServerModel).filter_by(id=override_server_id).first()
+        if not srv:
+            return []
+        if online_only and srv.status == "offline":
+            return []
+        return [srv]
+
+    q = db.query(ServerModel)
+    if target == "all":
+        rows = q.all()
+    elif target.startswith("env:"):
+        rows = q.filter_by(env=target[4:]).all()
+    else:
+        rows = q.filter_by(id=target).all()
+
+    if online_only:
+        online_rows = [s for s in rows if s.status != "offline"]
+        if online_rows:
+            return online_rows
+        return []
+    return rows
+
+
+def execute_automation(
+    db: Session,
+    auto: AutomationModel,
+    *,
+    override_server_id: str | None = None,
+    triggered_by: str = "admin",
+    now_dt: datetime | None = None,
+    is_retry: bool = False,
+) -> dict:
+    now_dt = now_dt or datetime.now(timezone.utc)
+    ts = now_dt.isoformat()
+    if not is_retry:
+        auto.lastRetryAttempt = 0
+
+    denied = match_hard_deny(auto.script)
+    if denied:
+        auto.lastStatus = "blocked"
+        auto.lastRunAt = ts
+        append_audit(
+            db,
+            actor=triggered_by,
+            actor_name="Scheduler" if triggered_by == "schedule" else ("AutoScript" if triggered_by == "automation" else "admin"),
+            action="automation.blocked",
+            target=auto.name,
+            decision="DENY",
+            detail=denied,
+            ip="192.168.1.10" if triggered_by == "admin" else None,
+        )
+        db.commit()
+        return {"ok": False, "decision": "DENY", "reason": denied, "jobs": [], "notifications": []}
+
+    online_only = triggered_by in ("schedule", "automation")
+    targets = _resolve_automation_targets(
+        db,
+        auto.targetServerId,
+        override_server_id,
+        online_only=True,
+    )
+    if not targets and not online_only:
+        # Manual run fallback if target server happens to be offline but exists
+        targets = _resolve_automation_targets(
+            db,
+            auto.targetServerId,
+            override_server_id,
+            online_only=False,
+        )
+
+    if not targets:
+        return {
+            "ok": False,
+            "decision": "ALLOW",
+            "reason": {"id": "Tidak ada server target online.", "en": "No online target server found."},
+            "jobs": [],
+            "notifications": [],
+        }
+
+    jobs: list[JobModel] = []
+    for srv in targets:
+        queued = _queue_real_agent_job(
+            db,
+            server_id=srv.id,
+            title={"id": f"Script: {auto.name}", "en": f"Script: {auto.name}"},
+            kind="script",
+            tool="run_script",
+            command=auto.script,
+            triggered_by=triggered_by,
+            initial_logs=[f"[automation] {auto.id} ({auto.triggerType}) — 0 AI tokens"],
+        )
+        if queued:
+            jobs.append(queued)
+        else:
+            job = JobModel(
+                id=f"JOB-{random.randint(6000, 9999)}",
+                serverId=srv.id,
+                title={"id": f"Script: {auto.name}", "en": f"Script: {auto.name}"},
+                kind="script",
+                tool="run_script",
+                status="success",
+                triggeredBy=triggered_by,
+                approvalId=None,
+                startedAt=ts,
+                finishedAt=ts,
+                log=[
+                    f"[automation] {auto.id} ({auto.triggerType}) — 0 AI tokens",
+                    f"$ {auto.script}",
+                    f"[runner] executed on {srv.name}",
+                    "[done] exit code 0",
+                ],
+            )
+            db.add(job)
+            jobs.append(job)
+
+    auto.lastRunAt = ts
+    auto.lastStatus = jobs[-1].status
+    auto.lastJobId = jobs[-1].id
+    auto.runCount = (auto.runCount or 0) + 1
+
+    actor_name = (
+        "Scheduler"
+        if triggered_by == "schedule"
+        else (
+            "Webhook"
+            if triggered_by == "webhook"
+            else ("AutoScript" if triggered_by == "automation" else "admin")
+        )
+    )
+    target_names = ", ".join(s.name for s in targets)
+    job_ids = [j.id for j in jobs]
+    append_audit(
+        db,
+        actor=triggered_by,
+        actor_name=actor_name,
+        action="automation.run",
+        target=f"{auto.name} ({target_names})",
+        decision="ALLOW",
+        detail={
+            "id": f"Script '{auto.name}' dijalankan ({triggered_by}, 0 token AI) → {', '.join(job_ids)}",
+            "en": f"Script '{auto.name}' ran ({triggered_by}, 0 AI tokens) → {', '.join(job_ids)}",
+        },
+        ip="192.168.1.10" if triggered_by == "admin" else None,
+    )
+
+    notes: list[dict] = []
+    if auto.notifyOnRun and triggered_by in ("schedule", "admin", "webhook"):
+        notes.append(
+            {
+                "event": "ai_action" if triggered_by == "automation" else "incident",
+                "title": f"[SCRIPT] {auto.name}",
+                "message": (
+                    f"Trigger: {triggered_by} (0 AI tokens)\n"
+                    f"Target: {target_names}\n"
+                    f"Job: {', '.join(job_ids)} ({auto.lastStatus})"
+                ),
+                "html": (
+                    f"⚙️ <b>[SCRIPT] {auto.name}</b>\n"
+                    f"Trigger: <code>{triggered_by}</code> (0 token AI)\n"
+                    f"Target: <code>{target_names}</code>\n"
+                    f"Job: <code>{', '.join(job_ids)}</code> ({auto.lastStatus})"
+                ),
+                "severity": "info",
+            }
+        )
+
+    db.commit()
+    db.refresh(auto)
+    return {
+        "ok": True,
+        "decision": "ALLOW",
+        "jobs": job_ids,
+        "status": auto.lastStatus,
+        "notifications": notes,
+    }
+
+
+def run_due_scheduled_automations(db: Session, now_dt: datetime | None = None) -> list[dict]:
+    now_dt = now_dt or datetime.now(timezone.utc)
+    rows = db.query(AutomationModel).filter_by(enabled=True, triggerType="schedule").all()
+    notes: list[dict] = []
+    for auto in rows:
+        interval_sec = max(1, int(auto.intervalMin or 60)) * 60
+        due = auto.lastRunAt is None
+        if not due and auto.lastRunAt:
+            last_dt = _parse_iso(auto.lastRunAt, now_dt)
+            due = (now_dt - last_dt).total_seconds() >= interval_sec
+        if due:
+            res = execute_automation(db, auto, triggered_by="schedule", now_dt=now_dt)
+            notes.extend(res.get("notifications") or [])
+    return notes
+
+
+def _trigger_alert_automations(
+    db: Session,
+    srv: ServerModel,
+    rule: AlertRuleModel,
+    inc: IncidentModel,
+    now_dt: datetime,
+) -> list[str]:
+    autos = (
+        db.query(AutomationModel)
+        .filter_by(enabled=True, triggerType="alert", alertRuleId=rule.id)
+        .all()
+    )
+    remedy_notes: list[str] = []
+    for auto in autos:
+        if auto.targetServerId not in ("all", srv.id, f"env:{srv.env}"):
+            continue
+        cooldown_sec = max(1, int(auto.cooldownMin or 15)) * 60
+        if auto.lastRunAt:
+            last_dt = _parse_iso(auto.lastRunAt, now_dt)
+            if (now_dt - last_dt).total_seconds() < cooldown_sec:
+                continue
+        res = execute_automation(
+            db,
+            auto,
+            override_server_id=srv.id,
+            triggered_by="automation",
+            now_dt=now_dt,
+        )
+        if res.get("ok") and res.get("jobs"):
+            jid = res["jobs"][0]
+            tl = list(inc.timeline or [])
+            tl.append(
+                {
+                    "at": now_dt.isoformat(),
+                    "type": "action",
+                    "message": {
+                        "id": f"Auto-remediasi script '{auto.name}' dijalankan ({jid} · 0 token AI)",
+                        "en": f"Auto-remediation script '{auto.name}' triggered ({jid} · 0 AI tokens)",
+                    },
+                }
+            )
+            inc.timeline = tl
+            remedy_notes.append(f"Auto-remediasi: {auto.name} ({jid} · 0 token AI)")
+    return remedy_notes
+
+
+def evaluate_log_automations(
+    db: Session,
+    srv: ServerModel,
+    logs: list[dict],
+    now_dt: datetime | None = None,
+) -> list[dict]:
+    if not logs:
+        return []
+    now_dt = now_dt or datetime.now(timezone.utc)
+    autos = db.query(AutomationModel).filter_by(enabled=True, triggerType="log").all()
+    notes: list[dict] = []
+    for auto in autos:
+        pattern = (auto.logPattern or "").strip()
+        if not pattern:
+            continue
+        if auto.targetServerId not in ("all", srv.id, f"env:{srv.env}"):
+            continue
+        cooldown_sec = max(1, int(auto.cooldownMin or 15)) * 60
+        if auto.lastRunAt:
+            last_dt = _parse_iso(auto.lastRunAt, now_dt)
+            if (now_dt - last_dt).total_seconds() < cooldown_sec:
+                continue
+
+        try:
+            rx = re.compile(pattern, re.I)
+            matched_line = next(
+                (
+                    f"{lg.get('service', '')}: {lg.get('message', '')}"
+                    for lg in logs
+                    if rx.search(f"{lg.get('service', '')} {lg.get('message', '')}")
+                ),
+                None,
+            )
+        except re.error:
+            low_pat = pattern.lower()
+            matched_line = next(
+                (
+                    f"{lg.get('service', '')}: {lg.get('message', '')}"
+                    for lg in logs
+                    if low_pat in f"{lg.get('service', '')} {lg.get('message', '')}".lower()
+                ),
+                None,
+            )
+
+        if not matched_line:
+            continue
+
+        res = execute_automation(
+            db,
+            auto,
+            override_server_id=srv.id,
+            triggered_by="automation",
+            now_dt=now_dt,
+        )
+        if res.get("ok") and res.get("jobs") and auto.notifyOnRun:
+            jid = res["jobs"][0]
+            notes.append(
+                {
+                    "event": "incident",
+                    "title": f"[LOG SCRIPT] {auto.name} — {srv.name}",
+                    "message": (
+                        f"Server: {srv.name} ({srv.ip})\n"
+                        f"Pola cocok: {pattern}\n"
+                        f"Log: {matched_line[:180]}\n"
+                        f"Job: {jid} (0 AI tokens)"
+                    ),
+                    "html": (
+                        f"⚡ <b>[LOG SCRIPT] {auto.name}</b>\n"
+                        f"Server: <code>{srv.name}</code> ({srv.ip})\n"
+                        f"Pola: <code>{pattern}</code>\n"
+                        f"Job: <code>{jid}</code> (0 token AI)"
+                    ),
+                    "severity": "warning",
+                }
+            )
+    return notes
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso(ts_str: str | None, fallback: datetime) -> datetime:
+    if not ts_str:
+        return fallback
+    try:
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return fallback
+
+
+def evaluate_server_alerts(
+    db: Session,
+    srv: ServerModel,
+    metrics: dict,
+    now_dt: datetime | None = None,
+) -> list[dict]:
+    """Evaluate Prometheus-style pending -> firing -> resolved alert state machine."""
+    now_dt = now_dt or datetime.now(timezone.utc)
+    ts = now_dt.isoformat()
+
+    silences = db.query(AlertSilenceModel).all()
+    is_silenced = False
+    for sil in silences:
+        if sil.target in ("all", f"env:{srv.env}", f"srv:{srv.id}"):
+            if _parse_iso(sil.endsAt, now_dt - timedelta(seconds=1)) > now_dt:
+                is_silenced = True
+                break
+
+    alert_notifications: list[dict] = []
+
+    def _ensure_incident(rule: AlertRuleModel, val: float) -> IncidentModel:
+        existing_inc = (
+            db.query(IncidentModel)
+            .filter(
+                IncidentModel.serverId == srv.id,
+                IncidentModel.metric == rule.metric,
+                IncidentModel.status.in_(["open", "investigating", "waiting_approval"]),
+            )
+            .first()
+        )
+        if existing_inc:
+            return existing_inc
+        inc = IncidentModel(
+            id=f"INC-{random.randint(2000, 9999)}",
+            serverId=srv.id,
+            title={"id": f"{rule.name} pada {srv.name} ({val})", "en": f"{rule.name} on {srv.name} ({val})"},
+            severity=rule.severity,
+            status="open",
+            metric=rule.metric,
+            value=val,
+            startedAt=ts,
+            resolvedAt=None,
+            aiSummary={
+                "id": f"Alert {rule.name} menyala dari metrik real VM ({rule.metric}={val}).",
+                "en": f"Alert {rule.name} fired from live VM metrics ({rule.metric}={val}).",
+            },
+            rootCause=None,
+            timeline=[
+                {
+                    "at": ts,
+                    "type": "alert",
+                    "message": {
+                        "id": f"Alert {rule.name} menyala ({val})",
+                        "en": f"Alert {rule.name} fired ({val})",
+                    },
+                }
+            ],
+        )
+        db.add(inc)
+        return inc
+
+    rules = db.query(AlertRuleModel).filter_by(enabled=True).all()
+    for rule in rules:
+        if rule.scope not in ("all", srv.env, srv.id):
+            continue
+
+        val = float((metrics or {}).get(rule.metric, 0))
+        breached = (val > rule.threshold) if rule.operator == ">" else (val < rule.threshold)
+        state_id = f"{rule.id}:{srv.id}"
+        st = db.query(AlertStateModel).filter_by(id=state_id).first()
+        required_sec = max(0, int(rule.durationMin or 0)) * 60
+
+        if breached and not is_silenced:
+            if st is None:
+                st = AlertStateModel(
+                    id=state_id,
+                    ruleId=rule.id,
+                    serverId=srv.id,
+                    state="ok",
+                    pendingSince=None,
+                    firedAt=None,
+                    resolvedAt=None,
+                    lastValue=val,
+                    incidentId=None,
+                    updatedAt=ts,
+                )
+                db.add(st)
+
+            if st.state in ("ok", "resolved"):
+                if required_sec == 0:
+                    inc = _ensure_incident(rule, val)
+                    st.state = "firing"
+                    st.pendingSince = ts
+                    st.firedAt = ts
+                    st.resolvedAt = None
+                    st.lastValue = val
+                    st.incidentId = inc.id
+                    st.updatedAt = ts
+                    db.add(
+                        AuditEntryModel(
+                            id=f"AU-{uuid.uuid4().hex[:6].upper()}",
+                            at=ts,
+                            actor="system",
+                            actorName="AlertEngine",
+                            action="alert.firing",
+                            target=srv.name,
+                            decision=None,
+                            detail={
+                                "id": f"Alert {rule.name} FIRING ({rule.metric}={val})",
+                                "en": f"Alert {rule.name} FIRING ({rule.metric}={val})",
+                            },
+                            ip=srv.ip,
+                        )
+                    )
+                    remedy_notes = _trigger_alert_automations(db, srv, rule, inc, now_dt)
+                    extra_msg = ("\n" + "\n".join(remedy_notes)) if remedy_notes else ""
+                    extra_html = ("\n" + "\n".join(f"⚡ {n}" for n in remedy_notes)) if remedy_notes else ""
+                    alert_notifications.append(
+                        {
+                            "event": "incident",
+                            "title": f"[FIRING] {rule.name} — {srv.name}",
+                            "message": f"Server: {srv.name} ({srv.ip})\nMetrik: {rule.metric}={val} (batas {rule.operator} {rule.threshold}){extra_msg}",
+                            "html": f"🚨 <b>[FIRING] {rule.name}</b>\nServer: <code>{srv.name}</code> ({srv.ip})\nMetrik: <code>{rule.metric}={val}</code> (batas {rule.operator} {rule.threshold}){extra_html}",
+                            "severity": rule.severity,
+                        }
+                    )
+                else:
+                    st.state = "pending"
+                    st.pendingSince = ts
+                    st.firedAt = None
+                    st.resolvedAt = None
+                    st.lastValue = val
+                    st.updatedAt = ts
+            elif st.state == "pending":
+                st.lastValue = val
+                st.updatedAt = ts
+                pending_dt = _parse_iso(st.pendingSince, now_dt)
+                elapsed = (now_dt - pending_dt).total_seconds()
+                if elapsed >= required_sec:
+                    inc = _ensure_incident(rule, val)
+                    st.state = "firing"
+                    st.firedAt = ts
+                    st.resolvedAt = None
+                    st.incidentId = inc.id
+                    db.add(
+                        AuditEntryModel(
+                            id=f"AU-{uuid.uuid4().hex[:6].upper()}",
+                            at=ts,
+                            actor="system",
+                            actorName="AlertEngine",
+                            action="alert.firing",
+                            target=srv.name,
+                            decision=None,
+                            detail={
+                                "id": f"Alert {rule.name} FIRING setelah {rule.durationMin}m ({rule.metric}={val})",
+                                "en": f"Alert {rule.name} FIRING after {rule.durationMin}m ({rule.metric}={val})",
+                            },
+                            ip=srv.ip,
+                        )
+                    )
+                    remedy_notes = _trigger_alert_automations(db, srv, rule, inc, now_dt)
+                    extra_msg = ("\n" + "\n".join(remedy_notes)) if remedy_notes else ""
+                    extra_html = ("\n" + "\n".join(f"⚡ {n}" for n in remedy_notes)) if remedy_notes else ""
+                    alert_notifications.append(
+                        {
+                            "event": "incident",
+                            "title": f"[FIRING] {rule.name} — {srv.name}",
+                            "message": f"Server: {srv.name} ({srv.ip})\nMetrik: {rule.metric}={val} (melewati {rule.operator} {rule.threshold} selama {rule.durationMin}m){extra_msg}",
+                            "html": f"🚨 <b>[FIRING] {rule.name}</b>\nServer: <code>{srv.name}</code> ({srv.ip})\nMetrik: <code>{rule.metric}={val}</code> (melewati {rule.operator} {rule.threshold} selama {rule.durationMin}m){extra_html}",
+                            "severity": rule.severity,
+                        }
+                    )
+            elif st.state == "firing":
+                st.lastValue = val
+                st.updatedAt = ts
+        elif not breached:
+            if st is not None and st.state == "pending":
+                st.state = "ok"
+                st.pendingSince = None
+                st.lastValue = val
+                st.updatedAt = ts
+            elif st is not None and st.state == "firing":
+                st.state = "resolved"
+                st.resolvedAt = ts
+                st.pendingSince = None
+                st.lastValue = val
+                st.updatedAt = ts
+
+                inc = None
+                if st.incidentId:
+                    inc = db.query(IncidentModel).filter_by(id=st.incidentId).first()
+                if not inc:
+                    inc = (
+                        db.query(IncidentModel)
+                        .filter(
+                            IncidentModel.serverId == srv.id,
+                            IncidentModel.metric == rule.metric,
+                            IncidentModel.status.in_(["open", "investigating", "waiting_approval"]),
+                        )
+                        .first()
+                    )
+                if inc and inc.status not in ("resolved", "ignored"):
+                    inc.status = "resolved"
+                    inc.resolvedAt = ts
+                    tl = list(inc.timeline or [])
+                    tl.append(
+                        {
+                            "at": ts,
+                            "type": "resolved",
+                            "message": {
+                                "id": f"Alert {rule.name} pulih otomatis ({rule.metric}={val})",
+                                "en": f"Alert {rule.name} auto-resolved ({rule.metric}={val})",
+                            },
+                        }
+                    )
+                    inc.timeline = tl
+
+                db.add(
+                    AuditEntryModel(
+                        id=f"AU-{uuid.uuid4().hex[:6].upper()}",
+                        at=ts,
+                        actor="system",
+                        actorName="AlertEngine",
+                        action="alert.resolved",
+                        target=srv.name,
+                        decision=None,
+                        detail={
+                            "id": f"Alert {rule.name} RESOLVED ({rule.metric}={val})",
+                            "en": f"Alert {rule.name} RESOLVED ({rule.metric}={val})",
+                        },
+                        ip=srv.ip,
+                    )
+                )
+                alert_notifications.append(
+                    {
+                        "event": "incident",
+                        "title": f"[RESOLVED] {rule.name} — {srv.name}",
+                        "message": f"Server: {srv.name} ({srv.ip})\nMetrik kembali normal: {rule.metric}={val} (batas {rule.operator} {rule.threshold})",
+                        "html": f"✅ <b>[RESOLVED] {rule.name}</b>\nServer: <code>{srv.name}</code> ({srv.ip})\nMetrik kembali normal: <code>{rule.metric}={val}</code> (batas {rule.operator} {rule.threshold})",
+                        "severity": "resolved",
+                    }
+                )
+
+    return alert_notifications
 
 
 def append_audit(
@@ -148,7 +973,14 @@ def get_policy_dict(db: Session) -> dict:
 
 def get_metric_series(srv: ServerModel, metric: str, range_str: str, db: Session | None = None) -> list[list[float]]:
     if db is not None:
-        range_ms = {"1h": 3_600_000, "6h": 21_600_000, "24h": 86_400_000, "7d": 604_800_000}.get(range_str, 3_600_000)
+        range_ms = {
+            "5m": 300_000,
+            "15m": 900_000,
+            "1h": 3_600_000,
+            "6h": 21_600_000,
+            "24h": 86_400_000,
+            "7d": 604_800_000,
+        }.get(range_str, 3_600_000)
         cutoff = (datetime.now(timezone.utc).timestamp() * 1000) - range_ms
         samples = (
             db.query(MetricSampleModel)
@@ -157,11 +989,11 @@ def get_metric_series(srv: ServerModel, metric: str, range_str: str, db: Session
             .all()
         )
         if samples:
-            return [[s.ts, float(getattr(s, metric, 0.0))] for s in samples[-120:]]
+            return [[s.ts, float(getattr(s, metric, 0.0))] for s in samples[-240:]]
 
     current = float((srv.metrics or {}).get(metric, 0))
-    counts = {"1h": 30, "6h": 36, "24h": 48, "7d": 56}
-    step_ms = {"1h": 120_000, "6h": 600_000, "24h": 1_800_000, "7d": 10_800_000}
+    counts = {"5m": 20, "15m": 30, "1h": 30, "6h": 36, "24h": 48, "7d": 56}
+    step_ms = {"5m": 15_000, "15m": 30_000, "1h": 120_000, "6h": 600_000, "24h": 1_800_000, "7d": 10_800_000}
     n = counts.get(range_str, 30)
     step = step_ms.get(range_str, 120_000)
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -560,3 +1392,331 @@ def approve_request(db: Session, approval_id: str) -> JobModel | None:
     db.commit()
     db.refresh(job)
     return job
+
+
+# ---------------------------------------------------------------------------
+# Non-AI Script Automation Engine (0 AI Tokens)
+# ---------------------------------------------------------------------------
+def _resolve_automation_targets(
+    db: Session,
+    target: str,
+    override_server_id: str | None = None,
+    *,
+    online_only: bool = True,
+) -> list[ServerModel]:
+    if override_server_id:
+        srv = db.query(ServerModel).filter_by(id=override_server_id).first()
+        if not srv:
+            return []
+        if online_only and srv.status == "offline":
+            return []
+        return [srv]
+
+    q = db.query(ServerModel)
+    if target == "all":
+        rows = q.all()
+    elif target.startswith("env:"):
+        rows = q.filter_by(env=target[4:]).all()
+    else:
+        rows = q.filter_by(id=target).all()
+
+    if online_only:
+        online_rows = [s for s in rows if s.status != "offline"]
+        if online_rows:
+            return online_rows
+        return []
+    return rows
+
+
+def execute_automation(
+    db: Session,
+    auto: AutomationModel,
+    *,
+    override_server_id: str | None = None,
+    triggered_by: str = "admin",
+    now_dt: datetime | None = None,
+    is_retry: bool = False,
+) -> dict:
+    now_dt = now_dt or datetime.now(timezone.utc)
+    ts = now_dt.isoformat()
+    if not is_retry:
+        auto.lastRetryAttempt = 0
+
+    denied = match_hard_deny(auto.script)
+    if denied:
+        auto.lastStatus = "blocked"
+        auto.lastRunAt = ts
+        append_audit(
+            db,
+            actor=triggered_by,
+            actor_name="Scheduler" if triggered_by == "schedule" else ("AutoScript" if triggered_by == "automation" else "admin"),
+            action="automation.blocked",
+            target=auto.name,
+            decision="DENY",
+            detail=denied,
+            ip="192.168.1.10" if triggered_by == "admin" else None,
+        )
+        db.commit()
+        return {"ok": False, "decision": "DENY", "reason": denied, "jobs": [], "notifications": []}
+
+    online_only = triggered_by in ("schedule", "automation")
+    targets = _resolve_automation_targets(
+        db,
+        auto.targetServerId,
+        override_server_id,
+        online_only=True,
+    )
+    if not targets and not online_only:
+        # Manual run fallback if target server happens to be offline but exists
+        targets = _resolve_automation_targets(
+            db,
+            auto.targetServerId,
+            override_server_id,
+            online_only=False,
+        )
+
+    if not targets:
+        return {
+            "ok": False,
+            "decision": "ALLOW",
+            "reason": {"id": "Tidak ada server target online.", "en": "No online target server found."},
+            "jobs": [],
+            "notifications": [],
+        }
+
+    jobs: list[JobModel] = []
+    for srv in targets:
+        queued = _queue_real_agent_job(
+            db,
+            server_id=srv.id,
+            title={"id": f"Script: {auto.name}", "en": f"Script: {auto.name}"},
+            kind="script",
+            tool="run_script",
+            command=auto.script,
+            triggered_by=triggered_by,
+            initial_logs=[f"[automation] {auto.id} ({auto.triggerType}) — 0 AI tokens"],
+        )
+        if queued:
+            jobs.append(queued)
+        else:
+            job = JobModel(
+                id=f"JOB-{random.randint(6000, 9999)}",
+                serverId=srv.id,
+                title={"id": f"Script: {auto.name}", "en": f"Script: {auto.name}"},
+                kind="script",
+                tool="run_script",
+                status="success",
+                triggeredBy=triggered_by,
+                approvalId=None,
+                startedAt=ts,
+                finishedAt=ts,
+                log=[
+                    f"[automation] {auto.id} ({auto.triggerType}) — 0 AI tokens",
+                    f"$ {auto.script}",
+                    f"[runner] executed on {srv.name}",
+                    "[done] exit code 0",
+                ],
+            )
+            db.add(job)
+            jobs.append(job)
+
+    auto.lastRunAt = ts
+    auto.lastStatus = jobs[-1].status
+    auto.lastJobId = jobs[-1].id
+    auto.runCount = (auto.runCount or 0) + 1
+
+    actor_name = (
+        "Scheduler"
+        if triggered_by == "schedule"
+        else (
+            "Webhook"
+            if triggered_by == "webhook"
+            else ("AutoScript" if triggered_by == "automation" else "admin")
+        )
+    )
+    target_names = ", ".join(s.name for s in targets)
+    job_ids = [j.id for j in jobs]
+    append_audit(
+        db,
+        actor=triggered_by,
+        actor_name=actor_name,
+        action="automation.run",
+        target=f"{auto.name} ({target_names})",
+        decision="ALLOW",
+        detail={
+            "id": f"Script '{auto.name}' dijalankan ({triggered_by}, 0 token AI) → {', '.join(job_ids)}",
+            "en": f"Script '{auto.name}' ran ({triggered_by}, 0 AI tokens) → {', '.join(job_ids)}",
+        },
+        ip="192.168.1.10" if triggered_by == "admin" else None,
+    )
+
+    notes: list[dict] = []
+    if auto.notifyOnRun and triggered_by in ("schedule", "admin", "webhook"):
+        notes.append(
+            {
+                "event": "ai_action" if triggered_by == "automation" else "incident",
+                "title": f"[SCRIPT] {auto.name}",
+                "message": (
+                    f"Trigger: {triggered_by} (0 AI tokens)\n"
+                    f"Target: {target_names}\n"
+                    f"Job: {', '.join(job_ids)} ({auto.lastStatus})"
+                ),
+                "html": (
+                    f"⚙️ <b>[SCRIPT] {auto.name}</b>\n"
+                    f"Trigger: <code>{triggered_by}</code> (0 token AI)\n"
+                    f"Target: <code>{target_names}</code>\n"
+                    f"Job: <code>{', '.join(job_ids)}</code> ({auto.lastStatus})"
+                ),
+                "severity": "info",
+            }
+        )
+
+    db.commit()
+    db.refresh(auto)
+    return {
+        "ok": True,
+        "decision": "ALLOW",
+        "jobs": job_ids,
+        "status": auto.lastStatus,
+        "notifications": notes,
+    }
+
+
+def run_due_scheduled_automations(db: Session, now_dt: datetime | None = None) -> list[dict]:
+    now_dt = now_dt or datetime.now(timezone.utc)
+    rows = db.query(AutomationModel).filter_by(enabled=True, triggerType="schedule").all()
+    notes: list[dict] = []
+    for auto in rows:
+        interval_sec = max(1, int(auto.intervalMin or 60)) * 60
+        due = auto.lastRunAt is None
+        if not due and auto.lastRunAt:
+            last_dt = _parse_iso(auto.lastRunAt, now_dt)
+            due = (now_dt - last_dt).total_seconds() >= interval_sec
+        if due:
+            res = execute_automation(db, auto, triggered_by="schedule", now_dt=now_dt)
+            notes.extend(res.get("notifications") or [])
+    return notes
+
+
+def _trigger_alert_automations(
+    db: Session,
+    srv: ServerModel,
+    rule: AlertRuleModel,
+    inc: IncidentModel,
+    now_dt: datetime,
+) -> list[str]:
+    autos = (
+        db.query(AutomationModel)
+        .filter_by(enabled=True, triggerType="alert", alertRuleId=rule.id)
+        .all()
+    )
+    remedy_notes: list[str] = []
+    for auto in autos:
+        if auto.targetServerId not in ("all", srv.id, f"env:{srv.env}"):
+            continue
+        cooldown_sec = max(1, int(auto.cooldownMin or 15)) * 60
+        if auto.lastRunAt:
+            last_dt = _parse_iso(auto.lastRunAt, now_dt)
+            if (now_dt - last_dt).total_seconds() < cooldown_sec:
+                continue
+        res = execute_automation(
+            db,
+            auto,
+            override_server_id=srv.id,
+            triggered_by="automation",
+            now_dt=now_dt,
+        )
+        if res.get("ok") and res.get("jobs"):
+            jid = res["jobs"][0]
+            tl = list(inc.timeline or [])
+            tl.append(
+                {
+                    "at": now_dt.isoformat(),
+                    "type": "action",
+                    "message": {
+                        "id": f"Auto-remediasi script '{auto.name}' dijalankan ({jid} · 0 token AI)",
+                        "en": f"Auto-remediation script '{auto.name}' triggered ({jid} · 0 AI tokens)",
+                    },
+                }
+            )
+            inc.timeline = tl
+            remedy_notes.append(f"Auto-remediasi: {auto.name} ({jid} · 0 token AI)")
+    return remedy_notes
+
+
+def evaluate_log_automations(
+    db: Session,
+    srv: ServerModel,
+    logs: list[dict],
+    now_dt: datetime | None = None,
+) -> list[dict]:
+    if not logs:
+        return []
+    now_dt = now_dt or datetime.now(timezone.utc)
+    autos = db.query(AutomationModel).filter_by(enabled=True, triggerType="log").all()
+    notes: list[dict] = []
+    for auto in autos:
+        pattern = (auto.logPattern or "").strip()
+        if not pattern:
+            continue
+        if auto.targetServerId not in ("all", srv.id, f"env:{srv.env}"):
+            continue
+        cooldown_sec = max(1, int(auto.cooldownMin or 15)) * 60
+        if auto.lastRunAt:
+            last_dt = _parse_iso(auto.lastRunAt, now_dt)
+            if (now_dt - last_dt).total_seconds() < cooldown_sec:
+                continue
+
+        try:
+            rx = re.compile(pattern, re.I)
+            matched_line = next(
+                (
+                    f"{lg.get('service', '')}: {lg.get('message', '')}"
+                    for lg in logs
+                    if rx.search(f"{lg.get('service', '')} {lg.get('message', '')}")
+                ),
+                None,
+            )
+        except re.error:
+            low_pat = pattern.lower()
+            matched_line = next(
+                (
+                    f"{lg.get('service', '')}: {lg.get('message', '')}"
+                    for lg in logs
+                    if low_pat in f"{lg.get('service', '')} {lg.get('message', '')}".lower()
+                ),
+                None,
+            )
+
+        if not matched_line:
+            continue
+
+        res = execute_automation(
+            db,
+            auto,
+            override_server_id=srv.id,
+            triggered_by="automation",
+            now_dt=now_dt,
+        )
+        if res.get("ok") and res.get("jobs") and auto.notifyOnRun:
+            jid = res["jobs"][0]
+            notes.append(
+                {
+                    "event": "incident",
+                    "title": f"[LOG SCRIPT] {auto.name} — {srv.name}",
+                    "message": (
+                        f"Server: {srv.name} ({srv.ip})\n"
+                        f"Pola cocok: {pattern}\n"
+                        f"Log: {matched_line[:180]}\n"
+                        f"Job: {jid} (0 AI tokens)"
+                    ),
+                    "html": (
+                        f"⚡ <b>[LOG SCRIPT] {auto.name}</b>\n"
+                        f"Server: <code>{srv.name}</code> ({srv.ip})\n"
+                        f"Pola: <code>{pattern}</code>\n"
+                        f"Job: <code>{jid}</code> (0 token AI)"
+                    ),
+                    "severity": "warning",
+                }
+            )
+    return notes

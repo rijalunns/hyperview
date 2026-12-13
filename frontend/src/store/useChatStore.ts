@@ -30,7 +30,12 @@ export interface ChatMessage {
   approvalId?: string
   jobId?: string
   blockedReason?: Localized
-  usedProvider?: { name: string; model: string; live: boolean }
+  usedProvider?: {
+    name: string
+    model: string
+    live: boolean
+    tokenUsage?: { prompt: number; completion: number; total: number; estimated: boolean }
+  }
   streaming?: boolean
 }
 

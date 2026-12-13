@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 from app.models import (
@@ -184,7 +185,114 @@ def _seed_observability(db: Session) -> None:
         db.commit()
 
 
+def _ensure_notification_channels(db: Session) -> None:
+    defaults = [
+        {
+            "id": "ch-telegram",
+            "type": "telegram",
+            "enabled": True,
+            "available": True,
+            "config": {"botToken": "7012...:AAH...x9Q", "chatId": "123456789"},
+            "events": ["incident", "approval", "ai_action", "report", "agent_offline"],
+        },
+        {
+            "id": "ch-email",
+            "type": "email",
+            "enabled": False,
+            "available": True,
+            "config": {
+                "smtpHost": "smtp.gmail.com",
+                "smtpPort": "587",
+                "username": "",
+                "appPassword": "",
+                "toEmail": "",
+            },
+            "events": ["incident", "agent_offline", "report"],
+        },
+        {
+            "id": "ch-discord",
+            "type": "discord",
+            "enabled": False,
+            "available": True,
+            "config": {"webhookUrl": "", "username": "HyperView Alerts"},
+            "events": ["incident", "agent_offline", "report"],
+        },
+        {
+            "id": "ch-whatsapp",
+            "type": "whatsapp",
+            "enabled": False,
+            "available": True,
+            "config": {
+                "provider": "fonnte",
+                "phone": "",
+                "apiToken": "",
+                "apiUrl": "",
+                "session": "default",
+            },
+            "events": ["incident", "agent_offline"],
+        },
+    ]
+    changed = False
+    for spec in defaults:
+        row = db.query(NotificationChannelModel).filter_by(id=spec["id"]).first()
+        if not row:
+            db.add(NotificationChannelModel(**spec))
+            changed = True
+            continue
+        if not row.available:
+            row.available = True
+            changed = True
+        if spec["type"] != "telegram":
+            if not row.config:
+                row.config = dict(spec["config"])
+                changed = True
+            if not row.events:
+                row.events = list(spec["events"])
+                changed = True
+    if changed:
+        db.commit()
+
+
 def seed_database(db: Session) -> None:
+    _ensure_notification_channels(db)
+
+    if not db.query(PolicySettingsModel).filter_by(id="global").first():
+        db.add(
+            PolicySettingsModel(
+                id="global",
+                globalMode="supervised",
+                envModes={"production": "supervised", "staging": "supervised", "lab": "autonomous"},
+                supervisedMatrix={"read": "auto", "low": "auto", "medium": "approval", "high": "approval"},
+                rateLimitPerHour=10,
+                circuitBreakerFailures=2,
+                maintenanceWindow={"enabled": False, "start": "01:00", "end": "05:00"},
+                autoSnapshotBeforeHigh=True,
+                hardDeny=[
+                    "rm -rf /",
+                    "mkfs",
+                    "dd of=/dev/*",
+                    "iptables -F",
+                    "userdel / passwd root",
+                    "systemctl stop hyperview-agent",
+                    "shutdown / poweroff",
+                    "curl | sh",
+                ],
+                killSwitch=False,
+            )
+        )
+        db.commit()
+
+    if db.query(AlertRuleModel).count() == 0:
+        db.add_all([
+            AlertRuleModel(id="AR-1", name="HighCPU", metric="cpu", operator=">", threshold=90, durationMin=5, severity="critical", scope="all", enabled=True, aiAutoInvestigate=True),
+            AlertRuleModel(id="AR-2", name="HighRAM", metric="ram", operator=">", threshold=85, durationMin=5, severity="warning", scope="all", enabled=True, aiAutoInvestigate=True),
+            AlertRuleModel(id="AR-3", name="DiskFull", metric="disk", operator=">", threshold=90, durationMin=1, severity="warning", scope="all", enabled=True, aiAutoInvestigate=True),
+        ])
+        db.commit()
+
+    if os.getenv("SEED_DEMO_DATA", "false").lower() != "true":
+        return
+
     if db.query(ServerModel).count() > 0:
         _seed_observability(db)
         return
@@ -632,9 +740,9 @@ def seed_database(db: Session) -> None:
 
     channels = [
         NotificationChannelModel(id="ch-telegram", type="telegram", enabled=True, available=True, config={"botToken": "7012...:AAH...x9Q", "chatId": "123456789"}, events=["incident", "approval", "ai_action", "report", "agent_offline"]),
-        NotificationChannelModel(id="ch-email", type="email", enabled=False, available=False, config={}, events=[]),
-        NotificationChannelModel(id="ch-discord", type="discord", enabled=False, available=False, config={}, events=[]),
-        NotificationChannelModel(id="ch-whatsapp", type="whatsapp", enabled=False, available=False, config={}, events=[]),
+        NotificationChannelModel(id="ch-email", type="email", enabled=False, available=True, config={"smtpHost": "smtp.gmail.com", "smtpPort": "587", "username": "", "appPassword": "", "toEmail": ""}, events=["incident", "agent_offline", "report"]),
+        NotificationChannelModel(id="ch-discord", type="discord", enabled=False, available=True, config={"webhookUrl": "", "username": "HyperView Alerts"}, events=["incident", "agent_offline", "report"]),
+        NotificationChannelModel(id="ch-whatsapp", type="whatsapp", enabled=False, available=True, config={"provider": "fonnte", "phone": "", "apiToken": "", "apiUrl": "", "session": "default"}, events=["incident", "agent_offline"]),
     ]
     db.add_all(channels)
 

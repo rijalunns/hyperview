@@ -434,6 +434,20 @@ def _run_tool_call(
     return {"error": f"Unknown tool {tool_name}"}
 
 
+def _estimate_tokens(text: str) -> int:
+    s = (text or "").strip()
+    return max(1, (len(s) + 3) // 4) if s else 0
+
+
+def _estimate_messages_tokens(messages: list[dict], include_tools: bool = True) -> int:
+    total = 380 if include_tools else 0
+    for m in messages:
+        total += 4 + _estimate_tokens(str(m.get("content") or ""))
+        if m.get("tool_calls"):
+            total += _estimate_tokens(json.dumps(m["tool_calls"], ensure_ascii=False))
+    return total
+
+
 def _extract_choice_and_usage(res: httpx.Response) -> tuple[dict, dict]:
     content_type = (res.headers.get("content-type") or "").lower()
     raw_text = res.text or ""
@@ -555,6 +569,11 @@ async def _try_real_llm(
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
     try:
+        prompt_tok = 0
+        completion_tok = 0
+        total_tok = 0
+        usage_estimated = False
+
         async with httpx.AsyncClient(timeout=35.0) as client:
             for _ in range(4):
                 payload = {
@@ -568,13 +587,40 @@ async def _try_real_llm(
                 res = await client.post(endpoint, headers=headers, json=payload)
                 res.raise_for_status()
                 choice, usage = _extract_choice_and_usage(res)
-                if provider and usage.get("total_tokens"):
-                    provider.tokensToday = (provider.tokensToday or 0) + int(usage["total_tokens"])
-                    db.commit()
+
+                if usage.get("total_tokens") or usage.get("prompt_tokens") or usage.get("completion_tokens"):
+                    p_t = int(usage.get("prompt_tokens") or 0)
+                    c_t = int(usage.get("completion_tokens") or 0)
+                    t_t = int(usage.get("total_tokens") or (p_t + c_t))
+                else:
+                    p_t = _estimate_messages_tokens(messages, include_tools=True)
+                    out_str = str(choice.get("content") or "")
+                    if choice.get("tool_calls"):
+                        out_str += json.dumps(choice["tool_calls"], ensure_ascii=False)
+                    c_t = _estimate_tokens(out_str)
+                    t_t = p_t + c_t
+                    usage_estimated = True
+
+                prompt_tok += p_t
+                completion_tok += c_t
+                total_tok += t_t
 
                 tool_calls = choice.get("tool_calls") or []
                 if not tool_calls:
+                    if provider and total_tok > 0:
+                        provider.tokensToday = (provider.tokensToday or 0) + total_tok
+                        provider.costTodayUsd = round(
+                            (provider.costTodayUsd or 0.0) + (total_tok / 1000.0) * 0.0005,
+                            4,
+                        )
+                        db.commit()
                     meta["live"] = True
+                    meta["tokenUsage"] = {
+                        "prompt": prompt_tok,
+                        "completion": completion_tok,
+                        "total": total_tok,
+                        "estimated": usage_estimated,
+                    }
                     return (choice.get("content") or ""), meta
 
                 messages.append(choice)
@@ -847,6 +893,7 @@ async def run_ai_agent(
         content = real_reply
     else:
         state_ctx = {"toolCalls": []}
+        used_provider["tokenUsage"] = {"prompt": 0, "completion": 0, "total": 0, "estimated": False}
         content = _run_fallback_agent(
             db,
             prompt=prompt,

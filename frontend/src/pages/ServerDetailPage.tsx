@@ -6,7 +6,9 @@ import {
   BellOff,
   FileSearch,
   HardDrive,
+  Layers,
   Play,
+  RefreshCw,
   RotateCw,
   Search,
   Square,
@@ -44,10 +46,11 @@ import {
   ProviderBadge,
   ServerStatusBadge,
 } from '@/components/shared/StatusBadge'
+import { cn } from '@/lib/utils'
 import { formatRelativeTime, formatUptime, getEffectiveMode, loc } from '@/lib/format'
 import { useAppStore } from '@/store/useAppStore'
 import { useDataStore } from '@/store/useDataStore'
-import type { AutonomyMode, ProcessInfo, SeriesPoint, TimeRange } from '@/types'
+import type { AutonomyMode, ChartAnnotation, ProcessInfo, SeriesPoint, TimeRange } from '@/types'
 
 export function ServerDetailPage() {
   const { id } = useParams<{ id: string }>()
@@ -72,11 +75,15 @@ export function ServerDetailPage() {
   const fetchServerTelemetry = useDataStore((s) => s.fetchServerTelemetry)
 
   const [range, setRange] = useState<TimeRange>('1h')
+  const [refreshSec, setRefreshSec] = useState<number>(5)
+  const [refreshing, setRefreshing] = useState(false)
+  const [showAnnotations, setShowAnnotations] = useState(true)
   const [logFilter, setLogFilter] = useState('')
   const [remoteTel, setRemoteTel] = useState<{
     seriesMap?: Record<string, SeriesPoint[]>
     processes: ProcessInfo[]
     logs: string[]
+    annotations?: ChartAnnotation[]
   } | null>(null)
 
   const server = servers.find((s) => s.id === id)
@@ -99,16 +106,59 @@ export function ServerDetailPage() {
     }
   }, [serverId, range, lastSeen, backendConnected, fetchServerTelemetry])
 
+  useEffect(() => {
+    if (!serverId || !backendConnected || refreshSec <= 0) return
+    const timer = setInterval(() => {
+      void fetchServerTelemetry(serverId, range)
+        .then((res) => setRemoteTel(res))
+        .catch(() => {})
+    }, refreshSec * 1000)
+    return () => clearInterval(timer)
+  }, [serverId, range, refreshSec, backendConnected, fetchServerTelemetry])
+
+  const handleManualRefresh = async () => {
+    if (!serverId || !backendConnected) return
+    setRefreshing(true)
+    try {
+      const res = await fetchServerTelemetry(serverId, range)
+      setRemoteTel(res)
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   const annotationLines = useMemo(() => {
     if (!serverId) return []
     const rangeMs: Record<TimeRange, number> = {
+      '5m': 300_000,
+      '15m': 900_000,
       '1h': 3600_000,
       '6h': 6 * 3600_000,
       '24h': 24 * 3600_000,
       '7d': 7 * 86400_000,
     }
     const minT = Date.now() - rangeMs[range]
+    const colorMap: Record<ChartAnnotation['type'], string> = {
+      incident: '#c25555',
+      resolved: '#4d8b7d',
+      ai_action: '#6366f1',
+      job: '#4f7cac',
+    }
     const markers: { xAxis: number; name: string; lineStyle: { color: string; type: 'dashed'; width: number } }[] = []
+
+    if (remoteTel?.annotations?.length) {
+      for (const ann of remoteTel.annotations) {
+        const t = new Date(ann.at).getTime()
+        if (t >= minT) {
+          markers.push({
+            xAxis: t,
+            name: ann.label,
+            lineStyle: { color: colorMap[ann.type] ?? '#4f7cac', type: 'dashed', width: 1 },
+          })
+        }
+      }
+      return markers
+    }
 
     for (const inc of incidents) {
       if (inc.serverId !== serverId) continue
@@ -117,7 +167,7 @@ export function ServerDetailPage() {
         markers.push({
           xAxis: tStart,
           name: inc.id,
-          lineStyle: { color: '#c25555', type: 'dashed', width: 1 },
+          lineStyle: { color: colorMap.incident, type: 'dashed', width: 1 },
         })
       }
       if (inc.resolvedAt) {
@@ -126,7 +176,7 @@ export function ServerDetailPage() {
           markers.push({
             xAxis: tRes,
             name: `${inc.id} ok`,
-            lineStyle: { color: '#4d8b7d', type: 'dashed', width: 1 },
+            lineStyle: { color: colorMap.resolved, type: 'dashed', width: 1 },
           })
         }
       }
@@ -138,12 +188,12 @@ export function ServerDetailPage() {
         markers.push({
           xAxis: tJob,
           name: j.id,
-          lineStyle: { color: '#4f7cac', type: 'dashed', width: 1 },
+          lineStyle: { color: j.triggeredBy === 'ai' ? colorMap.ai_action : colorMap.job, type: 'dashed', width: 1 },
         })
       }
     }
     return markers
-  }, [serverId, incidents, jobs, range])
+  }, [serverId, incidents, jobs, range, remoteTel])
 
   const cpuOpt = useMemo(
     () => {
@@ -164,7 +214,7 @@ export function ServerDetailPage() {
             areaStyle: { opacity: 0.06, color: '#4f7cac' },
             data: remoteTel?.seriesMap?.cpu ?? (serverId ? getMetricSeries(serverId, 'cpu', range) : []),
             markLine:
-              annotationLines.length > 0
+              showAnnotations && annotationLines.length > 0
                 ? {
                     symbol: ['none', 'none'],
                     silent: false,
@@ -176,7 +226,7 @@ export function ServerDetailPage() {
         ],
       }
     },
-    [serverId, cpuVal, range, getMetricSeries, annotationLines, remoteTel],
+    [serverId, cpuVal, range, getMetricSeries, annotationLines, showAnnotations, remoteTel],
   )
 
   const ramOpt = useMemo(
@@ -199,7 +249,7 @@ export function ServerDetailPage() {
             areaStyle: { opacity: 0.06, color: '#4d8b7d' },
             data: remoteTel?.seriesMap?.ram ?? (serverId ? getMetricSeries(serverId, 'ram', range) : []),
             markLine:
-              annotationLines.length > 0
+              showAnnotations && annotationLines.length > 0
                 ? {
                     symbol: ['none', 'none'],
                     label: { show: false },
@@ -219,7 +269,7 @@ export function ServerDetailPage() {
         ],
       }
     },
-    [serverId, ramVal, range, getMetricSeries, annotationLines, remoteTel],
+    [serverId, ramVal, range, getMetricSeries, annotationLines, showAnnotations, remoteTel],
   )
 
   const netOpt = useMemo(
@@ -240,6 +290,14 @@ export function ServerDetailPage() {
             lineStyle: { width: 1.5, color: '#4d8b7d' },
             itemStyle: { color: '#4d8b7d' },
             data: remoteTel?.seriesMap?.netIn ?? (serverId ? getMetricSeries(serverId, 'netIn', range) : []),
+            markLine:
+              showAnnotations && annotationLines.length > 0
+                ? {
+                    symbol: ['none', 'none'],
+                    label: { show: false },
+                    data: annotationLines,
+                  }
+                : undefined,
           },
           {
             name: 'Out (Mbps)',
@@ -253,7 +311,7 @@ export function ServerDetailPage() {
         ],
       }
     },
-    [serverId, netVal, range, getMetricSeries, remoteTel],
+    [serverId, netVal, range, getMetricSeries, annotationLines, showAnnotations, remoteTel],
   )
 
   if (!server) {
@@ -404,8 +462,8 @@ export function ServerDetailPage() {
         </div>
       </div>
 
-      {/* Time Range Switcher */}
-      <div className="flex items-center justify-between">
+      {/* Time Range, Auto-Refresh & Annotations Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap gap-1.5">
           {server.tags.map((tg) => (
             <Badge key={tg} variant="secondary" className="font-mono text-[11px]">
@@ -413,22 +471,59 @@ export function ServerDetailPage() {
             </Badge>
           ))}
         </div>
-        <div className="flex rounded-lg border border-border p-0.5">
-          {(['1h', '6h', '24h', '7d'] as TimeRange[]).map((r) => (
-            <Button
-              key={r}
-              variant={range === r ? 'secondary' : 'ghost'}
-              size="xs"
-              onClick={() => setRange(r)}
-            >
-              {r}
-            </Button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant={showAnnotations ? 'secondary' : 'outline'}
+            size="xs"
+            onClick={() => setShowAnnotations((v) => !v)}
+            className="gap-1.5"
+          >
+            <Layers className="size-3.5" />
+            {t('forecast.annotationsToggle')}
+            {annotationLines.length > 0 && (
+              <span className="font-mono text-[10px] opacity-75">({annotationLines.length})</span>
+            )}
+          </Button>
+
+          <Select value={String(refreshSec)} onValueChange={(v) => setRefreshSec(Number(v))}>
+            <SelectTrigger className="h-7 w-28 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="0">{t('forecast.refreshOff')}</SelectItem>
+              <SelectItem value="3">Live 3s</SelectItem>
+              <SelectItem value="5">Live 5s</SelectItem>
+              <SelectItem value="15">Live 15s</SelectItem>
+              <SelectItem value="30">Live 30s</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
+          </Button>
+
+          <div className="flex rounded-lg border border-border p-0.5">
+            {(['5m', '15m', '1h', '6h', '24h', '7d'] as TimeRange[]).map((r) => (
+              <Button
+                key={r}
+                variant={range === r ? 'secondary' : 'ghost'}
+                size="xs"
+                onClick={() => setRange(r)}
+              >
+                {r}
+              </Button>
+            ))}
+          </div>
         </div>
       </div>
 
       {/* Charts Grid */}
-      {annotationLines.length > 0 && (
+      {showAnnotations && annotationLines.length > 0 && (
         <div className="text-[11px] text-muted-foreground">{t('forecast.annotationsLegend')}</div>
       )}
       <div className="grid gap-4 lg:grid-cols-2">
