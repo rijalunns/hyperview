@@ -4,7 +4,7 @@ use crate::services::{append_audit, approve_request, execute_recipe, get_server_
 use crate::state::{now_iso, parse_json_str, ApiError, AppState};
 use axum::{
     extract::{Path, State},
-    routing::post,
+    routing::{delete, post},
     Json, Router,
 };
 use chrono::{Duration as ChronoDuration, Utc};
@@ -22,6 +22,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/approvals/:approval_id/reject", post(reject))
         .route("/api/recipes/:recipe_id/run", post(run_recipe_endpoint))
         .route("/api/reports/generate", post(generate_report))
+        .route("/api/reports/:report_id", delete(delete_report))
         .route("/api/reports/:report_id/send", post(send_report_channels))
         .route("/api/reports/:report_id/send-telegram", post(send_report_telegram))
 }
@@ -330,6 +331,30 @@ async fn generate_report(
         row_to_report,
     )?;
     Ok(Json(rpt))
+}
+
+async fn delete_report(
+    State(state): State<AppState>,
+    Path(report_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let conn = state.conn()?;
+    let deleted = conn.execute("DELETE FROM reports WHERE id = ?1", params![report_id])?;
+    if deleted > 0 {
+        append_audit(
+            &conn,
+            "admin",
+            "admin",
+            "report.delete",
+            &report_id,
+            None,
+            json!({
+                "id": format!("Laporan {report_id} dihapus"),
+                "en": format!("Report {report_id} deleted")
+            }),
+            Some("192.168.1.10"),
+        );
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn send_report_channels(

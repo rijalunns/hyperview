@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Calendar, Download, FileText, Plus, Printer, Send } from 'lucide-react'
+import { Calendar, Download, FileText, Plus, Printer, Send, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -17,6 +17,7 @@ export function ReportsPage() {
   const lang = useAppStore((s) => s.lang)
   const reports = useDataStore((s) => s.reports)
   const generateReport = useDataStore((s) => s.generateReport)
+  const deleteReport = useDataStore((s) => s.deleteReport)
   const sendReportTelegram = useDataStore((s) => s.sendReportTelegram)
   const sendReportAllChannels = useDataStore((s) => s.sendReportAllChannels)
 
@@ -27,6 +28,14 @@ export function ReportsPage() {
     const rpt = await generateReport(type)
     setSelectedId(rpt.id)
     toast.success(loc(rpt.title, lang))
+  }
+
+  const handleDelete = async (id: string) => {
+    await deleteReport(id)
+    if (selectedId === id) {
+      setSelectedId('')
+    }
+    toast.success(t('reports.deleted'))
   }
 
   const handleTelegram = async () => {
@@ -102,7 +111,20 @@ export function ReportsPage() {
                   <Badge variant="secondary" className="text-[10px] uppercase">
                     {rpt.type}
                   </Badge>
-                  <span className="font-mono text-[11px] text-muted-foreground">{rpt.id}</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-[11px] text-muted-foreground">{rpt.id}</span>
+                    <button
+                      type="button"
+                      title={t('common.delete')}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleDelete(rpt.id)
+                      }}
+                      className="rounded p-1 text-muted-foreground transition hover:bg-destructive/15 hover:text-destructive"
+                    >
+                      <Trash2 className="size-3.5" />
+                    </button>
+                  </div>
                 </div>
                 <div className="text-sm font-semibold">{loc(rpt.title, lang)}</div>
                 <p className="line-clamp-2 text-xs text-muted-foreground">{loc(rpt.summary, lang)}</p>
@@ -116,7 +138,13 @@ export function ReportsPage() {
         </div>
 
         <div className="lg:col-span-8">
-          {active && (
+          {!active ? (
+            <Card>
+              <CardContent className="py-14 text-center text-sm text-muted-foreground">
+                {t('reports.empty')}
+              </CardContent>
+            </Card>
+          ) : (
             <Card>
               <CardHeader className="border-b border-border/60 pb-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -147,6 +175,15 @@ export function ReportsPage() {
                     <Button size="sm" onClick={() => void handleSendAll()}>
                       <Send className="size-3.5" />
                       {t('reports.sendAllChannels')}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      onClick={() => void handleDelete(active.id)}
+                    >
+                      <Trash2 className="size-3.5" />
+                      {t('common.delete')}
                     </Button>
                   </div>
                 </div>

@@ -90,18 +90,18 @@ cd server && cargo build --release && cd ..
 ./server/target/release/hyperview-server
 ```
 
-Akses aplikasi langsung di **`http://localhost:8000`** (UI dan API sudah menyatu di port `8000`).
+Akses aplikasi langsung di **`http://localhost:8000`** (atau `http://<IP-SERVER>:8000`). **UI dashboard dan API sudah menyatu di port `8000`**—cukup buka port `8000` ini saja.
 
 ---
 
-### Opsi 3: Mode Development Frontend
-Jika sedang mengubah kode React di `frontend/` dan ingin *Hot Module Replacement (HMR)*:
+### Opsi 3: Mode Development Frontend *(Opsional — hanya saat edit kode React)*
+Jika sedang mengubah kode React di `frontend/` dan ingin *Hot Module Replacement (HMR)*, jalankan dua terminal berikut (untuk pemakaian biasa cukup **Opsi 1** atau **Opsi 2** di port `8000`):
 
 ```bash
 # Terminal 1: Jalankan Control Plane Rust di :8000
 ./server/target/release/hyperview-server
 
-# Terminal 2: Jalankan Vite Dev Server di :5173
+# Terminal 2: Jalankan Vite Dev Server di :5173 (khusus live reload saat coding)
 cd frontend && npm install && npm run dev -- --host 0.0.0.0 --port 5173
 ```
 

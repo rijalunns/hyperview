@@ -764,6 +764,25 @@ def generate_report(body: GenerateReportBody, db: Session = Depends(get_db)):
     return _to_dict(rpt)
 
 
+@app.delete("/api/reports/{report_id}")
+def delete_report(report_id: str, db: Session = Depends(get_db)):
+    rpt = db.query(ReportModel).filter_by(id=report_id).first()
+    if rpt:
+        db.delete(rpt)
+        db.commit()
+        append_audit(
+            db,
+            actor="admin",
+            actor_name="admin",
+            action="report.delete",
+            target=report_id,
+            decision=None,
+            detail={"id": f"Laporan {report_id} dihapus", "en": f"Report {report_id} deleted"},
+            ip="192.168.1.10",
+        )
+    return {"ok": True}
+
+
 # ---------------------------------------------------------------------------
 # Alert Rules
 # ---------------------------------------------------------------------------

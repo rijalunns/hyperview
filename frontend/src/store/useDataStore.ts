@@ -124,6 +124,7 @@ interface DataState {
   ignoreIncident: (id: string) => void
 
   generateReport: (type: 'daily' | 'weekly') => Promise<Report>
+  deleteReport: (reportId: string) => Promise<void>
   sendReportTelegram: (reportId: string) => Promise<{ ok: boolean; detail: string }>
   sendReportAllChannels: (reportId: string) => Promise<{ ok: boolean; results: Record<string, { ok: boolean; detail: string }> }>
   triggerContainerAction: (serverId: string, container: string, action: 'start' | 'restart' | 'stop') => Promise<ActionOutcome>
@@ -1110,6 +1111,13 @@ export const useDataStore = create<DataState>((set, get) => ({
     }
     set((s) => ({ reports: [rpt, ...s.reports] }))
     return rpt
+  },
+
+  deleteReport: async (reportId) => {
+    if (get().backendConnected) {
+      await apiFetch(`/api/reports/${reportId}`, { method: 'DELETE' })
+    }
+    set((s) => ({ reports: s.reports.filter((r) => r.id !== reportId) }))
   },
 
   sendReportTelegram: async (reportId) => {
