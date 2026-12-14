@@ -28,3 +28,10 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+
+# Rust Agent & Server
+agent/target/
+agent/dist/
+server/target/
+data/*.db
+data/*.db-*

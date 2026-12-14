@@ -56,6 +56,17 @@ export interface ProcessInfo {
   command: string
 }
 
+export interface ContainerInfo {
+  id: string
+  name: string
+  image: string
+  state: string
+  status: string
+  cpu: string
+  mem: string
+  memUsage: string
+}
+
 export type MetricKey = 'cpu' | 'ram' | 'disk' | 'swap' | 'load1' | 'netIn' | 'netOut'
 export type TimeRange = '5m' | '15m' | '1h' | '6h' | '24h' | '7d'
 export type SeriesPoint = [number, number] // [timestamp ms, value]

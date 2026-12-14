@@ -77,13 +77,23 @@ export function ServersPage() {
   const [newProvider, setNewProvider] = useState<ServerProvider>('virtualbox')
   const [controlUrl, setControlUrl] = useState('http://192.168.1.3:8000')
   const [candidateHosts, setCandidateHosts] = useState<string[]>([])
+  const [rustBinaryArches, setRustBinaryArches] = useState<string[]>([])
+  const [agentVersion, setAgentVersion] = useState('0.2.0-rs')
 
   useEffect(() => {
     if (!enrollOpen || !backendConnected) return
-    void apiFetch<{ defaultHost: string; candidateHosts: string[]; port: number }>('/api/agent/info')
+    void apiFetch<{
+      defaultHost: string
+      candidateHosts: string[]
+      port: number
+      rustBinaryArches?: string[]
+      agentVersion?: string
+    }>('/api/agent/info')
       .then((info) => {
         setCandidateHosts(info.candidateHosts)
         setControlUrl(`http://${info.defaultHost}:${info.port}`)
+        setRustBinaryArches(info.rustBinaryArches ?? [])
+        if (info.agentVersion) setAgentVersion(info.agentVersion)
       })
       .catch(() => {})
   }, [enrollOpen, backendConnected])
@@ -418,7 +428,14 @@ export function ServersPage() {
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('servers.commandLabel')}</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label>{t('servers.commandLabel')}</Label>
+                <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  {rustBinaryArches.length > 0
+                    ? `Rust v${agentVersion} (${rustBinaryArches.join(', ')})`
+                    : 'Rust / Python fallback'}
+                </span>
+              </div>
               <div className="relative rounded-md border border-border bg-zinc-950 p-3 pr-10 font-mono text-xs text-emerald-400">
                 <code className="break-all">{installCmd}</code>
                 <Button

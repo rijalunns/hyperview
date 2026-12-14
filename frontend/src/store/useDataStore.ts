@@ -27,6 +27,7 @@ import type {
   AutonomyMode,
   CapacityForecast,
   ChartAnnotation,
+  ContainerInfo,
   DashboardSummary,
   Env,
   Incident,
@@ -59,6 +60,7 @@ interface ActionOutcome {
 
 interface DataState {
   servers: Server[]
+  fleetCpuSeries: Record<string, SeriesPoint[]>
   incidents: Incident[]
   approvals: Approval[]
   jobs: Job[]
@@ -123,6 +125,9 @@ interface DataState {
 
   generateReport: (type: 'daily' | 'weekly') => Promise<Report>
   sendReportTelegram: (reportId: string) => Promise<{ ok: boolean; detail: string }>
+  sendReportAllChannels: (reportId: string) => Promise<{ ok: boolean; results: Record<string, { ok: boolean; detail: string }> }>
+  triggerContainerAction: (serverId: string, container: string, action: 'start' | 'restart' | 'stop') => Promise<ActionOutcome>
+  runQuickCommand: (serverId: string, command: string) => Promise<ActionOutcome>
 
   toggleAlertRule: (id: string) => void
   toggleAlertRuleAI: (id: string) => void
@@ -149,6 +154,7 @@ interface DataState {
   fetchServerTelemetry: (serverId: string, range: TimeRange) => Promise<{
     seriesMap?: Record<string, SeriesPoint[]>
     processes: ProcessInfo[]
+    containers?: ContainerInfo[]
     logs: string[]
     annotations?: ChartAnnotation[]
     forecast?: CapacityForecast[]
@@ -235,6 +241,7 @@ function streamJobLines(
 
 export const useDataStore = create<DataState>((set, get) => ({
   servers: initialServers,
+  fleetCpuSeries: {},
   incidents: initialIncidents,
   approvals: initialApprovals,
   jobs: initialJobs,
@@ -256,6 +263,7 @@ export const useDataStore = create<DataState>((set, get) => ({
     try {
       const data = await apiFetch<{
         servers: Server[]
+        fleetCpuSeries?: Record<string, SeriesPoint[]>
         incidents: Incident[]
         approvals: Approval[]
         jobs: Job[]
@@ -275,6 +283,7 @@ export const useDataStore = create<DataState>((set, get) => ({
       }>('/api/bootstrap')
       set({
         servers: data.servers,
+        fleetCpuSeries: data.fleetCpuSeries ?? {},
         incidents: data.incidents,
         approvals: data.approvals,
         jobs: data.jobs,
@@ -1115,6 +1124,36 @@ export const useDataStore = create<DataState>((set, get) => ({
     return { ok: true, detail: 'Demo' }
   },
 
+  sendReportAllChannels: async (reportId) => {
+    if (get().backendConnected) {
+      const res = await apiFetch<{ ok: boolean; results: Record<string, { ok: boolean; detail: string }> }>(
+        `/api/reports/${reportId}/send`,
+        { method: 'POST' },
+      )
+      await get().bootstrap()
+      return res
+    }
+    return { ok: true, results: {} }
+  },
+
+  triggerContainerAction: async (serverId, container, action) => {
+    const res = await apiFetch<ActionOutcome>(`/api/servers/${serverId}/container`, {
+      method: 'POST',
+      body: JSON.stringify({ container, action }),
+    })
+    await get().bootstrap()
+    return res
+  },
+
+  runQuickCommand: async (serverId, command) => {
+    const res = await apiFetch<ActionOutcome>(`/api/servers/${serverId}/command`, {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    })
+    await get().bootstrap()
+    return res
+  },
+
   toggleAlertRule: (id) => {
     if (get().backendConnected) {
       void apiFetch(`/api/alerts/${id}/toggle?field=enabled`, { method: 'PATCH' }).then(() =>
@@ -1391,6 +1430,7 @@ export const useDataStore = create<DataState>((set, get) => ({
     return apiFetch<{
       seriesMap?: Record<string, SeriesPoint[]>
       processes: ProcessInfo[]
+      containers?: ContainerInfo[]
       logs: string[]
       annotations?: ChartAnnotation[]
       forecast?: CapacityForecast[]

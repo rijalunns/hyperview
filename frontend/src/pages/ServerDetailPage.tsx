@@ -4,6 +4,7 @@ import { Link, useParams } from 'react-router-dom'
 import {
   ArrowLeft,
   BellOff,
+  Box,
   FileSearch,
   HardDrive,
   Layers,
@@ -12,6 +13,7 @@ import {
   RotateCw,
   Search,
   Square,
+  Terminal,
   TerminalSquare,
   TrendingUp,
 } from 'lucide-react'
@@ -50,7 +52,7 @@ import { cn } from '@/lib/utils'
 import { formatRelativeTime, formatUptime, getEffectiveMode, loc } from '@/lib/format'
 import { useAppStore } from '@/store/useAppStore'
 import { useDataStore } from '@/store/useDataStore'
-import type { AutonomyMode, ChartAnnotation, ProcessInfo, SeriesPoint, TimeRange } from '@/types'
+import type { AutonomyMode, ChartAnnotation, ContainerInfo, ProcessInfo, SeriesPoint, TimeRange } from '@/types'
 
 export function ServerDetailPage() {
   const { id } = useParams<{ id: string }>()
@@ -71,6 +73,8 @@ export function ServerDetailPage() {
   const getServerLogs = useDataStore((s) => s.getServerLogs)
   const setServerModeOverride = useDataStore((s) => s.setServerModeOverride)
   const triggerServiceAction = useDataStore((s) => s.triggerServiceAction)
+  const triggerContainerAction = useDataStore((s) => s.triggerContainerAction)
+  const runQuickCommand = useDataStore((s) => s.runQuickCommand)
   const createSilence = useDataStore((s) => s.createSilence)
   const fetchServerTelemetry = useDataStore((s) => s.fetchServerTelemetry)
 
@@ -79,9 +83,12 @@ export function ServerDetailPage() {
   const [refreshing, setRefreshing] = useState(false)
   const [showAnnotations, setShowAnnotations] = useState(true)
   const [logFilter, setLogFilter] = useState('')
+  const [quickCmd, setQuickCmd] = useState('')
+  const [runningCmd, setRunningCmd] = useState(false)
   const [remoteTel, setRemoteTel] = useState<{
     seriesMap?: Record<string, SeriesPoint[]>
     processes: ProcessInfo[]
+    containers?: ContainerInfo[]
     logs: string[]
     annotations?: ChartAnnotation[]
   } | null>(null)
@@ -330,6 +337,7 @@ export function ServerDetailPage() {
 
   const eff = getEffectiveMode(server, policy)
   const processes = remoteTel?.processes?.length ? remoteTel.processes : getServerProcesses(server.id)
+  const containers = remoteTel?.containers ?? []
   const rawLogs = remoteTel?.logs?.length ? remoteTel.logs : getServerLogs(server.id)
   const logs = rawLogs.filter((line) =>
     logFilter.trim() ? line.toLowerCase().includes(logFilter.toLowerCase()) : true,
@@ -381,6 +389,32 @@ export function ServerDetailPage() {
       toast.error(loc(outcome.reason, lang))
     } else if (outcome.jobId) {
       toast.success(`${action} ${svc} — Job ${outcome.jobId}`)
+    }
+  }
+
+  const handleContainerAction = async (cname: string, action: 'start' | 'restart' | 'stop') => {
+    const outcome = await triggerContainerAction(server.id, cname, action)
+    if (outcome.decision === 'DENY') {
+      toast.error(loc(outcome.reason, lang))
+    } else if (outcome.jobId) {
+      toast.success(`docker ${action} ${cname} — Job ${outcome.jobId}`)
+    }
+  }
+
+  const handleQuickCmd = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!quickCmd.trim()) return
+    setRunningCmd(true)
+    try {
+      const outcome = await runQuickCommand(server.id, quickCmd.trim())
+      if (outcome.decision === 'DENY') {
+        toast.error(loc(outcome.reason, lang))
+      } else if (outcome.jobId) {
+        toast.success(`Job ${outcome.jobId} dikirim ke ${server.name}`)
+        setQuickCmd('')
+      }
+    } finally {
+      setRunningCmd(false)
     }
   }
 
@@ -630,10 +664,29 @@ export function ServerDetailPage() {
         </Card>
       </div>
 
-      {/* Tabs: Services, Processes, Logs, History */}
+      {/* Quick Command Runner */}
+      <form onSubmit={(e) => void handleQuickCmd(e)} className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-2.5">
+        <Terminal className="ml-1 size-4 shrink-0 text-muted-foreground" />
+        <Input
+          value={quickCmd}
+          onChange={(e) => setQuickCmd(e.target.value)}
+          placeholder={t('serverDetail.quickCmdPlaceholder')}
+          className="h-8 flex-1 border-0 bg-transparent font-mono text-xs shadow-none focus-visible:ring-0"
+        />
+        <Button type="submit" size="xs" disabled={runningCmd || !quickCmd.trim()} className="gap-1">
+          <Play className="size-3" />
+          {t('serverDetail.runCmd')}
+        </Button>
+      </form>
+
+      {/* Tabs: Services, Containers, Processes, Logs, History */}
       <Tabs defaultValue="services">
-        <TabsList>
+        <TabsList className="flex-wrap">
           <TabsTrigger value="services">{t('serverDetail.services')}</TabsTrigger>
+          <TabsTrigger value="containers">
+            <Box className="mr-1.5 size-3.5" />
+            {t('serverDetail.containers')} ({containers.length})
+          </TabsTrigger>
           <TabsTrigger value="processes">{t('serverDetail.processes')}</TabsTrigger>
           <TabsTrigger value="logs">{t('serverDetail.logs')}</TabsTrigger>
           <TabsTrigger value="history">{t('serverDetail.history')}</TabsTrigger>
@@ -701,6 +754,88 @@ export function ServerDetailPage() {
                     </TableCell>
                   </TableRow>
                 ))}
+              </TableBody>
+            </Table>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="containers" className="mt-4">
+          <Card>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Container</TableHead>
+                  <TableHead>Image</TableHead>
+                  <TableHead>{t('common.status')}</TableHead>
+                  <TableHead>CPU / RAM</TableHead>
+                  <TableHead className="text-right">{t('common.actions')}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {containers.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={5} className="p-6 text-center text-xs text-muted-foreground">
+                      {t('serverDetail.noContainers')}
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  containers.map((ct) => (
+                    <TableRow key={ct.id}>
+                      <TableCell>
+                        <div className="font-mono text-xs font-medium">{ct.name}</div>
+                        <div className="font-mono text-[10px] text-muted-foreground">{ct.id}</div>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">{ct.image}</TableCell>
+                      <TableCell>
+                        <Badge
+                          variant="outline"
+                          className={
+                            ct.state === 'running'
+                              ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-500'
+                              : 'border-zinc-500/30 bg-zinc-500/15 text-zinc-400'
+                          }
+                        >
+                          {ct.status}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">
+                        {ct.cpu} · {ct.memUsage}
+                      </TableCell>
+                      <TableCell className="space-x-1.5 text-right">
+                        {ct.state !== 'running' && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={server.status === 'offline'}
+                            onClick={() => void handleContainerAction(ct.name, 'start')}
+                          >
+                            <Play className="size-3" />
+                            {t('serverDetail.start')}
+                          </Button>
+                        )}
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={server.status === 'offline'}
+                          onClick={() => void handleContainerAction(ct.name, 'restart')}
+                        >
+                          <RotateCw className="size-3" />
+                          {t('serverDetail.restart')}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="text-destructive hover:text-destructive"
+                          disabled={server.status === 'offline' || ct.state !== 'running'}
+                          onClick={() => void handleContainerAction(ct.name, 'stop')}
+                        >
+                          <Square className="size-3" />
+                          {t('serverDetail.stop')}
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
               </TableBody>
             </Table>
           </Card>

@@ -173,6 +173,50 @@ def read_services():
     return svcs
 
 
+def read_containers():
+    containers = []
+    try:
+        out = subprocess.check_output(
+            ["docker", "ps", "-a", "--format", "{{.ID}}||{{.Names}}||{{.Image}}||{{.State}}||{{.Status}}"],
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return containers
+
+    stats_map = {}
+    try:
+        st_out = subprocess.check_output(
+            ["docker", "stats", "--no-stream", "--format", "{{.Name}}||{{.CPUPerc}}||{{.MemPerc}}||{{.MemUsage}}"],
+            text=True,
+            timeout=4,
+        )
+        for ln in st_out.splitlines():
+            p = ln.strip().split("||")
+            if len(p) >= 4:
+                stats_map[p[0]] = {"cpu": p[1], "mem": p[2], "memUsage": p[3]}
+    except Exception:
+        pass
+
+    for ln in out.splitlines():
+        parts = ln.strip().split("||")
+        if len(parts) < 5:
+            continue
+        cid, cname, image, state, status = parts[:5]
+        st = stats_map.get(cname, {})
+        containers.append({
+            "id": cid[:12],
+            "name": cname,
+            "image": image,
+            "state": state,
+            "status": status,
+            "cpu": st.get("cpu", "0.00%"),
+            "mem": st.get("mem", "0.00%"),
+            "memUsage": st.get("memUsage", "—"),
+        })
+    return containers[:30]
+
+
 def read_logs(seen_lines):
     new_logs = []
     try:
@@ -270,6 +314,7 @@ def main():
             },
             "services": read_services(),
             "processes": read_processes(),
+            "containers": read_containers(),
             "logs": read_logs(seen_logs),
         }
 
@@ -327,13 +372,14 @@ if __name__ == "__main__":
 
 
 def render_install_sh() -> str:
-    return r'''#!/usr/bin/env bash
+    script = r'''#!/usr/bin/env bash
 set -euo pipefail
 
 SERVER_URL=""
 NAME="$(hostname)"
 ENV="lab"
 PROVIDER="virtualbox"
+AGENT_MODE="rust"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -341,48 +387,102 @@ while [[ $# -gt 0 ]]; do
     --name) NAME="$2"; shift 2 ;;
     --env) ENV="$2"; shift 2 ;;
     --provider) PROVIDER="$2"; shift 2 ;;
+    --agent) AGENT_MODE="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
 
 if [[ -z "$SERVER_URL" ]]; then
-  echo "Usage: install.sh --server http://<HOST_IP>:8000 [--name vm-name] [--env lab] [--provider virtualbox]"
+  echo "Usage: install.sh --server http://<HOST_IP>:8000 [--name vm-name] [--env lab] [--provider virtualbox] [--agent rust|python]"
   exit 1
 fi
 
 SERVER_URL="${SERVER_URL%/}"
-echo "[HyperView] Installing agent on $NAME -> $SERVER_URL"
+echo "[HyperView] Installing agent ($AGENT_MODE) on $NAME -> $SERVER_URL"
+
+# Stop existing service so upgrading binary does not hit Text file busy
+systemctl stop hyperview-agent 2>/dev/null || true
 
 mkdir -p /opt/hyperview-agent /etc/hyperview
-curl -fsSL "$SERVER_URL/api/agent/agent.py" -o /opt/hyperview-agent/agent.py
-chmod +x /opt/hyperview-agent/agent.py
 
-OS_NAME=$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' || echo "Linux")
-IP_ADDR=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1")
-CORES=$(nproc 2>/dev/null || echo 2)
+RAW_ARCH="$(uname -m)"
+case "$RAW_ARCH" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *) ARCH="$RAW_ARCH" ;;
+esac
 
-ENROLL_JSON=$(python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1],"hostname":sys.argv[2],"ip":sys.argv[3],"os":sys.argv[4],"env":sys.argv[5],"provider":sys.argv[6],"cpuCores":int(sys.argv[7])}))' "$NAME" "$(hostname)" "$IP_ADDR" "$OS_NAME" "$ENV" "$PROVIDER" "$CORES")
+INSTALLED_KIND=""
 
-RESP=$(curl -fsSL -X POST "$SERVER_URL/api/agent/enroll" -H "Content-Type: application/json" -d "$ENROLL_JSON")
-SERVER_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["serverId"])' "$RESP")
-AGENT_TOKEN=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["agentToken"])' "$RESP")
+if [[ "$AGENT_MODE" == "rust" ]]; then
+  BIN_TMP="/opt/hyperview-agent/hyperview-agent.tmp"
+  BIN_PATH="/opt/hyperview-agent/hyperview-agent"
 
-cat > /etc/hyperview/agent.conf <<EOF
+  if curl -fsSL "$SERVER_URL/api/agent/binary/$ARCH" -o "$BIN_TMP" 2>/dev/null; then
+    mv "$BIN_TMP" "$BIN_PATH"
+    chmod +x "$BIN_PATH"
+    INSTALLED_KIND="rust"
+    echo "[HyperView] Downloaded prebuilt Rust binary ($ARCH)"
+  else
+    rm -f "$BIN_TMP"
+    if command -v cargo >/dev/null 2>&1; then
+      echo "[HyperView] Prebuilt binary for $ARCH unavailable; building from Rust source..."
+      SRC_DIR="/tmp/hyperview-agent-src"
+      rm -rf "$SRC_DIR"
+      mkdir -p "$SRC_DIR"
+      curl -fsSL "$SERVER_URL/api/agent/agent-rs.tar.gz" | tar -xz -C "$SRC_DIR"
+      (cd "$SRC_DIR" && cargo build --release)
+      cp "$SRC_DIR/target/release/hyperview-agent" "$BIN_PATH"
+      chmod +x "$BIN_PATH"
+      rm -rf "$SRC_DIR"
+      INSTALLED_KIND="rust"
+    else
+      echo "[HyperView] Prebuilt Rust binary for $ARCH not found and cargo is not installed; falling back to Python agent."
+    fi
+  fi
+fi
+
+if [[ "$INSTALLED_KIND" == "rust" ]]; then
+  SERVER_ID=$(/opt/hyperview-agent/hyperview-agent enroll \
+    --server "$SERVER_URL" \
+    --name "$NAME" \
+    --env "$ENV" \
+    --provider "$PROVIDER" \
+    --conf /etc/hyperview/agent.conf)
+  EXEC_START="/opt/hyperview-agent/hyperview-agent --conf /etc/hyperview/agent.conf"
+else
+  curl -fsSL "$SERVER_URL/api/agent/agent.py" -o /opt/hyperview-agent/agent.py
+  chmod +x /opt/hyperview-agent/agent.py
+
+  OS_NAME=$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' || echo "Linux")
+  IP_ADDR=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1")
+  CORES=$(nproc 2>/dev/null || echo 2)
+
+  ENROLL_JSON=$(python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1],"hostname":sys.argv[2],"ip":sys.argv[3],"os":sys.argv[4],"env":sys.argv[5],"provider":sys.argv[6],"cpuCores":int(sys.argv[7]),"agentVersion":"0.1.0-py"}))' "$NAME" "$(hostname)" "$IP_ADDR" "$OS_NAME" "$ENV" "$PROVIDER" "$CORES")
+
+  RESP=$(curl -fsSL -X POST "$SERVER_URL/api/agent/enroll" -H "Content-Type: application/json" -d "$ENROLL_JSON")
+  SERVER_ID=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["serverId"])' "$RESP")
+  AGENT_TOKEN=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["agentToken"])' "$RESP")
+
+  cat > /etc/hyperview/agent.conf <<EOF
 SERVER_URL=$SERVER_URL
 SERVER_ID=$SERVER_ID
 AGENT_TOKEN=$AGENT_TOKEN
 EOF
-chmod 600 /etc/hyperview/agent.conf
+  chmod 600 /etc/hyperview/agent.conf
+  EXEC_START="/usr/bin/python3 /opt/hyperview-agent/agent.py"
+  INSTALLED_KIND="python"
+fi
 
 cat > /etc/systemd/system/hyperview-agent.service <<EOF
 [Unit]
-Description=HyperView Monitoring & Ops Agent
+Description=HyperView Monitoring & Ops Agent ($INSTALLED_KIND)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /opt/hyperview-agent/agent.py
+ExecStart=$EXEC_START
 Restart=always
 RestartSec=5
 
@@ -392,5 +492,8 @@ EOF
 
 systemctl daemon-reload
 systemctl enable --now hyperview-agent
-echo "[HyperView] Agent enrolled as $SERVER_ID and running! Check status: systemctl status hyperview-agent"
+echo "[HyperView] Agent ($INSTALLED_KIND) enrolled as $SERVER_ID and running!"
+sleep 1
+ps -C hyperview-agent -o pid,rss,comm 2>/dev/null || systemctl status hyperview-agent --no-pager -l | head -n 12
 '''
+    return script.replace("\r\n", "\n")

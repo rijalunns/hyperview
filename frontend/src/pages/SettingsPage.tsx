@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router-dom'
+import { apiFetch } from '@/api/client'
 import {
   Bot,
   Check,
@@ -93,6 +94,28 @@ export function SettingsPage() {
   const [testingId, setTestingId] = useState<string | null>(null)
   const [testingChId, setTestingChId] = useState<string | null>(null)
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({})
+  const [curPw, setCurPw] = useState('')
+  const [newPw, setNewPw] = useState('')
+  const [savingPw, setSavingPw] = useState(false)
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!curPw || newPw.trim().length < 6) return
+    setSavingPw(true)
+    try {
+      await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: curPw, newPassword: newPw.trim() }),
+      })
+      setCurPw('')
+      setNewPw('')
+      toast.success(t('common.saved'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update password')
+    } finally {
+      setSavingPw(false)
+    }
+  }
 
   const toggleSecret = (key: string) =>
     setRevealedSecrets((prev) => ({ ...prev, [key]: !prev[key] }))
@@ -980,6 +1003,41 @@ export function SettingsPage() {
                   <p className="mt-0.5 text-xs text-muted-foreground">{t('settings.twoFaDesc')}</p>
                 </div>
               </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">{t('settings.changePasswordTitle')}</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={(e) => void handleChangePassword(e)} className="grid max-w-md gap-3">
+                <div className="space-y-1">
+                  <Label className="text-xs">{t('settings.currentPassword')}</Label>
+                  <Input
+                    type="password"
+                    value={curPw}
+                    onChange={(e) => setCurPw(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">{t('settings.newPassword')}</Label>
+                  <Input
+                    type="password"
+                    minLength={6}
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    required
+                  />
+                </div>
+                <div>
+                  <Button type="submit" size="sm" disabled={savingPw}>
+                    {savingPw && <Loader2 className="size-3.5 animate-spin" />}
+                    {t('settings.updatePassword')}
+                  </Button>
+                </div>
+              </form>
             </CardContent>
           </Card>
         </TabsContent>

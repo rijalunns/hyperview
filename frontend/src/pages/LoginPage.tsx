@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
-import { Activity, ArrowLeft, KeyRound, Languages, Moon, ShieldCheck, Sun } from 'lucide-react'
+import { Activity, ArrowLeft, KeyRound, Languages, Loader2, Moon, ShieldCheck, Sun } from 'lucide-react'
+import { toast } from 'sonner'
+import { apiFetch } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -21,6 +23,23 @@ export function LoginPage() {
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('hyperview')
   const [totp, setTotp] = useState('123456')
+  const [loading, setLoading] = useState(false)
+
+  const performLogin = async (u: string, p: string) => {
+    setLoading(true)
+    try {
+      const res = await apiFetch<{ token: string; user: { username: string } }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: u, password: p }),
+      })
+      login(res.user.username, res.token)
+      navigate('/')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Login failed')
+    } finally {
+      setLoading(false)
+    }
+  }
 
   const handleCreds = (e: React.FormEvent) => {
     e.preventDefault()
@@ -31,13 +50,11 @@ export function LoginPage() {
   const handleTotp = (e: React.FormEvent) => {
     e.preventDefault()
     if (totp.trim().length !== 6) return
-    login(username.trim())
-    navigate('/')
+    void performLogin(username.trim(), password)
   }
 
   const handleQuickDemo = () => {
-    login('admin')
-    navigate('/')
+    void performLogin(username.trim() || 'admin', password || 'hyperview')
   }
 
   return (
@@ -116,7 +133,8 @@ export function LoginPage() {
                   autoFocus
                 />
               </div>
-              <Button type="submit" className="w-full">
+              <Button type="submit" disabled={loading} className="w-full">
+                {loading && <Loader2 className="size-4 animate-spin" />}
                 {t('login.verifyTotp')}
               </Button>
               <Button

@@ -17,7 +17,9 @@ from app.models import (
     ReportModel,
     ServerModel,
     UptimeMonitorModel,
+    UserModel,
 )
+from app.security import encrypt_channel_config, hash_password
 
 
 def _ago(minutes: float) -> str:
@@ -249,12 +251,33 @@ def _ensure_notification_channels(db: Session) -> None:
             if not row.events:
                 row.events = list(spec["events"])
                 changed = True
+        enc_cfg = encrypt_channel_config(row.config)
+        if enc_cfg != (row.config or {}):
+            row.config = enc_cfg
+            changed = True
     if changed:
+        db.commit()
+
+
+def _ensure_default_admin(db: Session) -> None:
+    if db.query(UserModel).count() == 0:
+        default_pw = os.getenv("ADMIN_DEFAULT_PASSWORD", "hyperview").strip() or "hyperview"
+        db.add(
+            UserModel(
+                id="usr-admin",
+                username="admin",
+                email="admin@hyperview.local",
+                role="admin",
+                passwordHash=hash_password(default_pw),
+                createdAt=datetime.now(timezone.utc).isoformat(),
+            )
+        )
         db.commit()
 
 
 def seed_database(db: Session) -> None:
     _ensure_notification_channels(db)
+    _ensure_default_admin(db)
 
     if not db.query(PolicySettingsModel).filter_by(id="global").first():
         db.add(

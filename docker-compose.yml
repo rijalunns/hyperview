@@ -1,0 +1,15 @@
+services:
+  hyperview:
+    build: .
+    container_name: hyperview
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - DB_PATH=/app/data/hyperview.db
+      - MASTER_KEY=${MASTER_KEY:-hyperview-dev-master-key-change-in-prod}
+      - ADMIN_DEFAULT_PASSWORD=${ADMIN_DEFAULT_PASSWORD:-hyperview}
+    restart: unless-stopped

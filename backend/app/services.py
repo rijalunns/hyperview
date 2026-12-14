@@ -27,13 +27,14 @@ from app.models import (
     ServerModel,
 )
 from app.policy import evaluate_policy, match_hard_deny
+from app.security import decrypt_channel_config
 
 
 async def send_telegram_message(db: Session, text: str) -> tuple[bool, str]:
     ch = db.query(NotificationChannelModel).filter_by(type="telegram").first()
     if not ch or not ch.enabled:
         return False, "Telegram channel disabled"
-    cfg = ch.config or {}
+    cfg = decrypt_channel_config(ch.config)
     token = str(cfg.get("botToken", "")).strip()
     chat_id = str(cfg.get("chatId", "")).strip()
     if not token or not chat_id or "..." in token or chat_id == "123456789":
@@ -60,7 +61,7 @@ async def send_discord_message(
     ch = db.query(NotificationChannelModel).filter_by(type="discord").first()
     if not ch or not ch.enabled:
         return False, "Discord channel disabled"
-    cfg = ch.config or {}
+    cfg = decrypt_channel_config(ch.config)
     webhook_url = str(cfg.get("webhookUrl", "")).strip()
     if not webhook_url.startswith(("http://", "https://")):
         return False, "Invalid or empty Discord Webhook URL"
@@ -136,7 +137,7 @@ async def send_email_message(
     ch = db.query(NotificationChannelModel).filter_by(type="email").first()
     if not ch or not ch.enabled:
         return False, "Gmail/Email channel disabled"
-    cfg = ch.config or {}
+    cfg = decrypt_channel_config(ch.config)
     smtp_host = str(cfg.get("smtpHost", "")).strip() or "smtp.gmail.com"
     try:
         smtp_port = int(cfg.get("smtpPort") or 587)
@@ -173,7 +174,7 @@ async def send_whatsapp_message(
     ch = db.query(NotificationChannelModel).filter_by(type="whatsapp").first()
     if not ch or not ch.enabled:
         return False, "WhatsApp channel disabled"
-    cfg = ch.config or {}
+    cfg = decrypt_channel_config(ch.config)
     provider = str(cfg.get("provider", "fonnte")).strip().lower()
     phone = str(cfg.get("phone", "")).strip().replace(" ", "").lstrip("+")
     token = str(cfg.get("apiToken", "")).strip()
@@ -244,6 +245,7 @@ async def dispatch_alert_notifications(
     message: str,
     html: str | None = None,
     severity: str = "info",
+    **_ignored,
 ) -> dict[str, dict]:
     channels = (
         db.query(NotificationChannelModel)
@@ -667,6 +669,183 @@ def evaluate_log_automations(
     return notes
 
 
+# ---------------------------------------------------------------------------
+# Telemetry Auto-Pruning, Docker Containers & Quick Command Runner
+# ---------------------------------------------------------------------------
+def prune_old_telemetry(db: Session, retention_days: int = 14) -> dict:
+    now_dt = datetime.now(timezone.utc)
+    cutoff_dt = now_dt - timedelta(days=max(1, retention_days))
+    cutoff_ms = cutoff_dt.timestamp() * 1000
+    cutoff_iso = cutoff_dt.isoformat()
+
+    del_metrics = (
+        db.query(MetricSampleModel)
+        .filter(MetricSampleModel.ts < cutoff_ms)
+        .delete(synchronize_session=False)
+    )
+    del_logs = (
+        db.query(LogEntryModel)
+        .filter(LogEntryModel.ts < cutoff_iso)
+        .delete(synchronize_session=False)
+    )
+    if del_metrics or del_logs:
+        db.commit()
+    return {"deletedMetrics": del_metrics, "deletedLogs": del_logs}
+
+
+def execute_container_action(
+    db: Session,
+    *,
+    server_id: str,
+    container: str,
+    action: str,
+    triggered_by: str = "admin",
+) -> dict:
+    srv = db.query(ServerModel).filter_by(id=server_id).first()
+    if not srv:
+        return {"decision": "DENY", "reason": {"id": "Server tidak ditemukan.", "en": "Server not found."}}
+    if action not in ("start", "restart", "stop"):
+        return {"decision": "DENY", "reason": {"id": "Aksi container tidak valid.", "en": "Invalid container action."}}
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", container or ""):
+        return {"decision": "DENY", "reason": {"id": "Nama container tidak valid.", "en": "Invalid container name."}}
+
+    risk = "high" if action == "stop" else "low"
+    cmd = f"docker {action} {container}"
+    policy = get_policy_dict(db)
+    res = evaluate_policy(
+        server_name=srv.name,
+        server_env=srv.env,
+        server_mode_override=srv.modeOverride,
+        risk=risk,
+        command=cmd,
+        policy=policy,
+    )
+
+    append_audit(
+        db,
+        actor=triggered_by,
+        actor_name="HyperView AI" if triggered_by == "ai" else "admin",
+        action=f"container.{action}",
+        target=f"{srv.name}:{container}",
+        decision=res["decision"],
+        detail=res["reason"],
+        ip="192.168.1.10" if triggered_by == "admin" else None,
+    )
+
+    if res["decision"] == "DENY":
+        return {"decision": "DENY", "reason": res["reason"]}
+
+    queued = _queue_real_agent_job(
+        db,
+        server_id=server_id,
+        title={"id": f"Docker {action}: {container}", "en": f"Docker {action}: {container}"},
+        kind="action",
+        tool=f"docker_{action}",
+        command=cmd,
+        triggered_by=triggered_by,
+        initial_logs=[f"[policy] mode={res['effectiveMode']} decision={res['decision']}"],
+    )
+    if queued:
+        return {"decision": "ALLOW", "reason": res["reason"], "jobId": queued.id}
+
+    job = JobModel(
+        id=f"JOB-{random.randint(6000, 9999)}",
+        serverId=server_id,
+        title={"id": f"Docker {action}: {container}", "en": f"Docker {action}: {container}"},
+        kind="action",
+        tool=f"docker_{action}",
+        status="success",
+        triggeredBy=triggered_by,
+        approvalId=None,
+        startedAt=now_iso(),
+        finishedAt=now_iso(),
+        log=[f"$ {cmd}", f"[docker] {container}: {action} ok", "[done] exit code 0"],
+    )
+    db.add(job)
+    db.commit()
+    return {"decision": "ALLOW", "reason": res["reason"], "jobId": job.id}
+
+
+def execute_quick_command(
+    db: Session,
+    *,
+    server_id: str,
+    command: str,
+    triggered_by: str = "admin",
+) -> dict:
+    srv = db.query(ServerModel).filter_by(id=server_id).first()
+    if not srv:
+        return {"decision": "DENY", "reason": {"id": "Server tidak ditemukan.", "en": "Server not found."}}
+    clean_cmd = (command or "").strip()
+    if not clean_cmd:
+        return {"decision": "DENY", "reason": {"id": "Perintah tidak boleh kosong.", "en": "Command cannot be empty."}}
+
+    denied = match_hard_deny(clean_cmd)
+    if denied:
+        append_audit(
+            db,
+            actor=triggered_by,
+            actor_name="admin",
+            action="server.command",
+            target=srv.name,
+            decision="DENY",
+            detail=denied,
+            ip="192.168.1.10",
+        )
+        return {"decision": "DENY", "reason": denied}
+
+    policy = get_policy_dict(db)
+    res = evaluate_policy(
+        server_name=srv.name,
+        server_env=srv.env,
+        server_mode_override=srv.modeOverride,
+        risk="medium",
+        command=clean_cmd,
+        policy=policy,
+    )
+
+    append_audit(
+        db,
+        actor=triggered_by,
+        actor_name="admin",
+        action="server.command",
+        target=srv.name,
+        decision="ALLOW",
+        detail={"id": f"Quick command di {srv.name}: {clean_cmd[:80]}", "en": f"Quick command on {srv.name}: {clean_cmd[:80]}"},
+        ip="192.168.1.10",
+    )
+
+    queued = _queue_real_agent_job(
+        db,
+        server_id=server_id,
+        title={"id": f"Cmd: {clean_cmd[:36]}", "en": f"Cmd: {clean_cmd[:36]}"},
+        kind="script",
+        tool="run_script",
+        command=clean_cmd,
+        triggered_by=triggered_by,
+        initial_logs=[f"[quick-cmd] {clean_cmd}"],
+    )
+    if queued:
+        return {"decision": "ALLOW", "reason": res["reason"], "jobId": queued.id}
+
+    job = JobModel(
+        id=f"JOB-{random.randint(6000, 9999)}",
+        serverId=server_id,
+        title={"id": f"Cmd: {clean_cmd[:36]}", "en": f"Cmd: {clean_cmd[:36]}"},
+        kind="script",
+        tool="run_script",
+        status="success",
+        triggeredBy=triggered_by,
+        approvalId=None,
+        startedAt=now_iso(),
+        finishedAt=now_iso(),
+        log=[f"$ {clean_cmd}", f"[runner] executed on {srv.name}", "[done] exit code 0"],
+    )
+    db.add(job)
+    db.commit()
+    return {"decision": "ALLOW", "reason": res["reason"], "jobId": job.id}
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -805,6 +984,8 @@ def evaluate_server_alerts(
                             "message": f"Server: {srv.name} ({srv.ip})\nMetrik: {rule.metric}={val} (batas {rule.operator} {rule.threshold}){extra_msg}",
                             "html": f"🚨 <b>[FIRING] {rule.name}</b>\nServer: <code>{srv.name}</code> ({srv.ip})\nMetrik: <code>{rule.metric}={val}</code> (batas {rule.operator} {rule.threshold}){extra_html}",
                             "severity": rule.severity,
+                            "aiAutoInvestigate": bool(rule.aiAutoInvestigate),
+                            "incidentId": inc.id,
                         }
                     )
                 else:
@@ -851,6 +1032,8 @@ def evaluate_server_alerts(
                             "message": f"Server: {srv.name} ({srv.ip})\nMetrik: {rule.metric}={val} (melewati {rule.operator} {rule.threshold} selama {rule.durationMin}m){extra_msg}",
                             "html": f"🚨 <b>[FIRING] {rule.name}</b>\nServer: <code>{srv.name}</code> ({srv.ip})\nMetrik: <code>{rule.metric}={val}</code> (melewati {rule.operator} {rule.threshold} selama {rule.durationMin}m){extra_html}",
                             "severity": rule.severity,
+                            "aiAutoInvestigate": bool(rule.aiAutoInvestigate),
+                            "incidentId": inc.id,
                         }
                     )
             elif st.state == "firing":
@@ -1720,3 +1903,180 @@ def evaluate_log_automations(
                 }
             )
     return notes
+
+
+# ---------------------------------------------------------------------------
+# Telemetry Auto-Pruning, Docker Containers & Quick Command Runner
+# ---------------------------------------------------------------------------
+def prune_old_telemetry(db: Session, retention_days: int = 14) -> dict:
+    now_dt = datetime.now(timezone.utc)
+    cutoff_dt = now_dt - timedelta(days=max(1, retention_days))
+    cutoff_ms = cutoff_dt.timestamp() * 1000
+    cutoff_iso = cutoff_dt.isoformat()
+
+    del_metrics = (
+        db.query(MetricSampleModel)
+        .filter(MetricSampleModel.ts < cutoff_ms)
+        .delete(synchronize_session=False)
+    )
+    del_logs = (
+        db.query(LogEntryModel)
+        .filter(LogEntryModel.ts < cutoff_iso)
+        .delete(synchronize_session=False)
+    )
+    if del_metrics or del_logs:
+        db.commit()
+    return {"deletedMetrics": del_metrics, "deletedLogs": del_logs}
+
+
+def execute_container_action(
+    db: Session,
+    *,
+    server_id: str,
+    container: str,
+    action: str,
+    triggered_by: str = "admin",
+) -> dict:
+    srv = db.query(ServerModel).filter_by(id=server_id).first()
+    if not srv:
+        return {"decision": "DENY", "reason": {"id": "Server tidak ditemukan.", "en": "Server not found."}}
+    if action not in ("start", "restart", "stop"):
+        return {"decision": "DENY", "reason": {"id": "Aksi container tidak valid.", "en": "Invalid container action."}}
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", container or ""):
+        return {"decision": "DENY", "reason": {"id": "Nama container tidak valid.", "en": "Invalid container name."}}
+
+    risk = "high" if action == "stop" else "low"
+    cmd = f"docker {action} {container}"
+    policy = get_policy_dict(db)
+    res = evaluate_policy(
+        server_name=srv.name,
+        server_env=srv.env,
+        server_mode_override=srv.modeOverride,
+        risk=risk,
+        command=cmd,
+        policy=policy,
+    )
+
+    append_audit(
+        db,
+        actor=triggered_by,
+        actor_name="HyperView AI" if triggered_by == "ai" else "admin",
+        action=f"container.{action}",
+        target=f"{srv.name}:{container}",
+        decision=res["decision"],
+        detail=res["reason"],
+        ip="192.168.1.10" if triggered_by == "admin" else None,
+    )
+
+    if res["decision"] == "DENY":
+        return {"decision": "DENY", "reason": res["reason"]}
+
+    queued = _queue_real_agent_job(
+        db,
+        server_id=server_id,
+        title={"id": f"Docker {action}: {container}", "en": f"Docker {action}: {container}"},
+        kind="action",
+        tool=f"docker_{action}",
+        command=cmd,
+        triggered_by=triggered_by,
+        initial_logs=[f"[policy] mode={res['effectiveMode']} decision={res['decision']}"],
+    )
+    if queued:
+        return {"decision": "ALLOW", "reason": res["reason"], "jobId": queued.id}
+
+    job = JobModel(
+        id=f"JOB-{random.randint(6000, 9999)}",
+        serverId=server_id,
+        title={"id": f"Docker {action}: {container}", "en": f"Docker {action}: {container}"},
+        kind="action",
+        tool=f"docker_{action}",
+        status="success",
+        triggeredBy=triggered_by,
+        approvalId=None,
+        startedAt=now_iso(),
+        finishedAt=now_iso(),
+        log=[f"$ {cmd}", f"[docker] {container}: {action} ok", "[done] exit code 0"],
+    )
+    db.add(job)
+    db.commit()
+    return {"decision": "ALLOW", "reason": res["reason"], "jobId": job.id}
+
+
+def execute_quick_command(
+    db: Session,
+    *,
+    server_id: str,
+    command: str,
+    triggered_by: str = "admin",
+) -> dict:
+    srv = db.query(ServerModel).filter_by(id=server_id).first()
+    if not srv:
+        return {"decision": "DENY", "reason": {"id": "Server tidak ditemukan.", "en": "Server not found."}}
+    clean_cmd = (command or "").strip()
+    if not clean_cmd:
+        return {"decision": "DENY", "reason": {"id": "Perintah tidak boleh kosong.", "en": "Command cannot be empty."}}
+
+    denied = match_hard_deny(clean_cmd)
+    if denied:
+        append_audit(
+            db,
+            actor=triggered_by,
+            actor_name="admin",
+            action="server.command",
+            target=srv.name,
+            decision="DENY",
+            detail=denied,
+            ip="192.168.1.10",
+        )
+        return {"decision": "DENY", "reason": denied}
+
+    policy = get_policy_dict(db)
+    res = evaluate_policy(
+        server_name=srv.name,
+        server_env=srv.env,
+        server_mode_override=srv.modeOverride,
+        risk="medium",
+        command=clean_cmd,
+        policy=policy,
+    )
+
+    append_audit(
+        db,
+        actor=triggered_by,
+        actor_name="admin",
+        action="server.command",
+        target=srv.name,
+        decision="ALLOW",
+        detail={"id": f"Quick command di {srv.name}: {clean_cmd[:80]}", "en": f"Quick command on {srv.name}: {clean_cmd[:80]}"},
+        ip="192.168.1.10",
+    )
+
+    queued = _queue_real_agent_job(
+        db,
+        server_id=server_id,
+        title={"id": f"Cmd: {clean_cmd[:36]}", "en": f"Cmd: {clean_cmd[:36]}"},
+        kind="script",
+        tool="run_script",
+        command=clean_cmd,
+        triggered_by=triggered_by,
+        initial_logs=[f"[quick-cmd] {clean_cmd}"],
+    )
+    if queued:
+        return {"decision": "ALLOW", "reason": res["reason"], "jobId": queued.id}
+
+    job = JobModel(
+        id=f"JOB-{random.randint(6000, 9999)}",
+        serverId=server_id,
+        title={"id": f"Cmd: {clean_cmd[:36]}", "en": f"Cmd: {clean_cmd[:36]}"},
+        kind="script",
+        tool="run_script",
+        status="success",
+        triggeredBy=triggered_by,
+        approvalId=None,
+        startedAt=now_iso(),
+        finishedAt=now_iso(),
+        log=[f"$ {clean_cmd}", f"[runner] executed on {srv.name}", "[done] exit code 0"],
+    )
+    db.add(job)
+    db.commit()
+    return {"decision": "ALLOW", "reason": res["reason"], "jobId": job.id}

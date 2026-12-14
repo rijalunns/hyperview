@@ -1,0 +1,26 @@
+[package]
+name = "hyperview-agent"
+version = "0.2.0"
+edition = "2021"
+description = "Lightweight zero-dependency Linux monitoring and operations agent for HyperView"
+
+[features]
+default = []
+tls = ["ureq/tls"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+ctrlc = { version = "3.4", features = ["termination"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

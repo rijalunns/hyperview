@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Calendar, FileText, Plus, Printer, Send } from 'lucide-react'
+import { Calendar, Download, FileText, Plus, Printer, Send } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -18,6 +18,7 @@ export function ReportsPage() {
   const reports = useDataStore((s) => s.reports)
   const generateReport = useDataStore((s) => s.generateReport)
   const sendReportTelegram = useDataStore((s) => s.sendReportTelegram)
+  const sendReportAllChannels = useDataStore((s) => s.sendReportAllChannels)
 
   const [selectedId, setSelectedId] = useState<string>(reports[0]?.id ?? '')
   const active = reports.find((r) => r.id === selectedId) ?? reports[0] ?? null
@@ -36,6 +37,34 @@ export function ReportsPage() {
     } else {
       toast.info(`${t('reports.sentTelegram')} (${res.detail})`)
     }
+  }
+
+  const handleSendAll = async () => {
+    if (!active) return
+    const res = await sendReportAllChannels(active.id)
+    const entries = Object.entries(res.results || {})
+    if (entries.length === 0) {
+      toast.info(lang === 'id' ? 'Tidak ada channel aktif dengan event report.' : 'No active channels subscribed to report events.')
+      return
+    }
+    const okList = entries.filter(([, v]) => v.ok).map(([k]) => k)
+    if (okList.length > 0) {
+      toast.success(`${t('reports.sentAll')}: ${okList.join(', ')}`)
+    } else {
+      toast.error(entries.map(([k, v]) => `${k}: ${v.detail}`).join(' | '))
+    }
+  }
+
+  const handleExportMd = () => {
+    if (!active) return
+    const md = `# ${loc(active.title, lang)}\n\n> ${loc(active.summary, lang)}\n\n${loc(active.content, lang)}\n`
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${active.id}.md`
+    a.click()
+    URL.revokeObjectURL(url)
   }
 
   return (
@@ -102,14 +131,22 @@ export function ReportsPage() {
                       {formatDateTime(active.periodEnd, lang)}
                     </p>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" size="sm" onClick={handleExportMd}>
+                      <Download className="size-3.5" />
+                      {t('reports.exportMd')}
+                    </Button>
                     <Button variant="outline" size="sm" onClick={() => window.print()}>
                       <Printer className="size-3.5" />
                       {t('reports.print')}
                     </Button>
-                    <Button size="sm" onClick={() => void handleTelegram()}>
+                    <Button variant="outline" size="sm" onClick={() => void handleTelegram()}>
                       <Send className="size-3.5" />
                       {t('reports.sendTelegram')}
+                    </Button>
+                    <Button size="sm" onClick={() => void handleSendAll()}>
+                      <Send className="size-3.5" />
+                      {t('reports.sendAllChannels')}
                     </Button>
                   </div>
                 </div>

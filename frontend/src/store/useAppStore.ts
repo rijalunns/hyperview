@@ -16,6 +16,7 @@ export interface ReauthRequest {
 
 interface AppState {
   isAuthenticated: boolean
+  token: string | null
   user: {
     username: string
     email: string
@@ -29,7 +30,7 @@ interface AppState {
   aiDrawerContext: AIDrawerContext | null
   reauthRequest: ReauthRequest | null
 
-  login: (username?: string) => void
+  login: (username?: string, token?: string) => void
   logout: () => void
   setTheme: (theme: 'dark' | 'light') => void
   toggleTheme: () => void
@@ -59,9 +60,25 @@ function getInitialLang(): Lang {
   }
 }
 
+function getInitialToken(): string | null {
+  try {
+    return localStorage.getItem('hv_token')
+  } catch {
+    return null
+  }
+}
+
+function getInitialUsername(): string {
+  try {
+    return localStorage.getItem('hv_user') || 'admin'
+  } catch {
+    return 'admin'
+  }
+}
+
 function getInitialAuth(): boolean {
   try {
-    return localStorage.getItem('hv_auth') === '1'
+    return Boolean(localStorage.getItem('hv_token'))
   } catch {
     return false
   }
@@ -69,8 +86,9 @@ function getInitialAuth(): boolean {
 
 export const useAppStore = create<AppState>((set, get) => ({
   isAuthenticated: getInitialAuth(),
+  token: getInitialToken(),
   user: {
-    username: 'admin',
+    username: getInitialUsername(),
     email: 'admin@hyperview.local',
     role: 'admin',
     twoFactorEnabled: true,
@@ -82,14 +100,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   aiDrawerContext: null,
   reauthRequest: null,
 
-  login: (username = 'admin') => {
+  login: (username = 'admin', token?: string) => {
     try {
       localStorage.setItem('hv_auth', '1')
+      localStorage.setItem('hv_user', username || 'admin')
+      if (token) localStorage.setItem('hv_token', token)
     } catch {
       // ignore storage errors
     }
     set((s) => ({
       isAuthenticated: true,
+      token: token ?? s.token,
       user: { ...s.user, username: username || 'admin' },
     }))
   },
@@ -97,10 +118,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   logout: () => {
     try {
       localStorage.removeItem('hv_auth')
+      localStorage.removeItem('hv_token')
     } catch {
       // ignore
     }
-    set({ isAuthenticated: false, aiDrawerOpen: false })
+    set({ isAuthenticated: false, token: null, aiDrawerOpen: false })
   },
 
   setTheme: (theme) => {
@@ -148,3 +170,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   requestReauth: (req) => set({ reauthRequest: req }),
   clearReauth: () => set({ reauthRequest: null }),
 }))
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('hv:unauthorized', () => {
+    useAppStore.getState().logout()
+  })
+}

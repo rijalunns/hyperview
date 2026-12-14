@@ -33,6 +33,7 @@ export function OverviewPage() {
   const openAIDrawer = useAppStore((s) => s.openAIDrawer)
 
   const servers = useDataStore((s) => s.servers)
+  const fleetCpuSeries = useDataStore((s) => s.fleetCpuSeries)
   const incidents = useDataStore((s) => s.incidents)
   const approvals = useDataStore((s) => s.approvals)
   const auditLog = useDataStore((s) => s.auditLog)
@@ -61,10 +62,10 @@ export function OverviewPage() {
         lineStyle: { width: 1.5, color: palette[idx % palette.length] },
         itemStyle: { color: palette[idx % palette.length] },
         areaStyle: { opacity: 0.05, color: palette[idx % palette.length] },
-        data: getMetricSeries(srv.id, 'cpu', '1h'),
+        data: fleetCpuSeries[srv.id]?.length ? fleetCpuSeries[srv.id] : getMetricSeries(srv.id, 'cpu', '1h'),
       })),
     }
-  }, [servers, getMetricSeries])
+  }, [servers, fleetCpuSeries, getMetricSeries])
 
   return (
     <div className="space-y-6">
@@ -231,32 +232,32 @@ export function OverviewPage() {
       </div>
 
       {/* Bottom 2 columns: Pending Approvals + Incidents/Audit */}
-      <div className="grid gap-5 lg:grid-cols-2">
-        <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">{t('overview.pendingQueue')}</h2>
+      <div className="grid items-stretch gap-5 lg:grid-cols-2">
+        <Card className="flex flex-col shadow-none">
+          <CardHeader className="flex flex-row items-center justify-between pb-2.5">
+            <CardTitle className="text-sm font-semibold">{t('overview.pendingQueue')}</CardTitle>
             <Link to="/approvals" className="text-xs font-medium text-primary hover:underline">
               {t('common.viewAll')}
             </Link>
-          </div>
-          {pendingApprovals.length === 0 ? (
-            <Card>
-              <CardContent className="p-6 text-center text-xs text-muted-foreground">
+          </CardHeader>
+          <CardContent className="flex flex-1 flex-col">
+            {pendingApprovals.length === 0 ? (
+              <div className="flex flex-1 items-center justify-center py-6 text-center text-xs text-muted-foreground">
                 {t('overview.noPending')}
-              </CardContent>
-            </Card>
-          ) : (
-            <div className="space-y-3">
-              {pendingApprovals.slice(0, 2).map((apr) => (
-                <ApprovalCard key={apr.id} approval={apr} compact />
-              ))}
-            </div>
-          )}
-        </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {pendingApprovals.slice(0, 2).map((apr) => (
+                  <ApprovalCard key={apr.id} approval={apr} compact />
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
 
-        <div className="space-y-5">
+        <div className="flex flex-col gap-5">
           {/* Active Incidents */}
-          <Card>
+          <Card className="shadow-none">
             <CardHeader className="flex flex-row items-center justify-between pb-2.5">
               <CardTitle className="text-sm font-semibold">{t('overview.activeIncidents')}</CardTitle>
               <Link to="/incidents" className="text-xs font-medium text-primary hover:underline">
@@ -287,7 +288,7 @@ export function OverviewPage() {
           </Card>
 
           {/* Recent Audit */}
-          <Card>
+          <Card className="flex-1 shadow-none">
             <CardHeader className="flex flex-row items-center justify-between pb-2.5">
               <CardTitle className="text-sm font-semibold">{t('overview.recentAudit')}</CardTitle>
               <Link to="/audit" className="text-xs font-medium text-primary hover:underline">

@@ -256,6 +256,7 @@ class AgentAuthModel(Base):
     agentToken: Mapped[str] = mapped_column(String(128), unique=True, index=True)
     isReal: Mapped[bool] = mapped_column(Boolean, default=True)
     latestProcesses: Mapped[list] = mapped_column(JSON, default=list)
+    latestContainers: Mapped[list] = mapped_column(JSON, default=list)
     pendingCommands: Mapped[list] = mapped_column(JSON, default=list)
 
 
@@ -296,4 +297,15 @@ class AutomationModel(Base):
     lastStatus: Mapped[str | None] = mapped_column(String(24), nullable=True)
     lastJobId: Mapped[str | None] = mapped_column(String(32), nullable=True)
     runCount: Mapped[int] = mapped_column(Integer, default=0)
+    createdAt: Mapped[str] = mapped_column(String(64))
+
+
+class UserModel(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    email: Mapped[str] = mapped_column(String(128), default="admin@hyperview.local")
+    role: Mapped[str] = mapped_column(String(32), default="admin")
+    passwordHash: Mapped[str] = mapped_column(String(256))
     createdAt: Mapped[str] = mapped_column(String(64))

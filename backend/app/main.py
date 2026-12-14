@@ -1,24 +1,27 @@
 import asyncio
+import io
 import os
 import random
 import secrets
 import socket
+import tarfile
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.agent_script import AGENT_PY_SOURCE, render_install_sh
-from app.ai_orchestrator import run_ai_agent
+from app.ai_orchestrator import auto_investigate_incident, run_ai_agent
 from app.database import Base, SessionLocal, engine, get_db
 from app.models import (
     AIProviderModel,
@@ -40,6 +43,7 @@ from app.models import (
     ReportModel,
     ServerModel,
     UptimeMonitorModel,
+    UserModel,
 )
 from app.observability import (
     compute_log_histogram,
@@ -48,7 +52,17 @@ from app.observability import (
     probe_monitor,
 )
 from app.policy import match_hard_deny
-from app.security import decrypt_secret, encrypt_secret, mask_secret
+from app.security import (
+    create_auth_token,
+    decrypt_channel_config,
+    decrypt_secret,
+    encrypt_channel_config,
+    encrypt_secret,
+    hash_password,
+    mask_secret,
+    verify_auth_token,
+    verify_password,
+)
 from app.seed import seed_database
 from app.services import (
     append_audit,
@@ -57,12 +71,15 @@ from app.services import (
     evaluate_log_automations,
     evaluate_server_alerts,
     execute_automation,
+    execute_container_action,
+    execute_quick_command,
     execute_recipe,
     execute_service_action,
     get_metric_series,
     get_server_logs,
     get_server_processes,
     now_iso,
+    prune_old_telemetry,
     run_due_scheduled_automations,
     send_discord_message,
     send_email_message,
@@ -80,14 +97,18 @@ CORS_ORIGINS = [
 
 
 async def _automation_scheduler_loop():
+    prune_tick = 0
     while True:
         try:
             await asyncio.sleep(30)
+            prune_tick += 1
             db = SessionLocal()
             try:
                 notes = run_due_scheduled_automations(db)
                 for note in notes:
                     await dispatch_alert_notifications(db, **note)
+                if prune_tick % 120 == 0:
+                    prune_old_telemetry(db, retention_days=14)
             finally:
                 db.close()
         except asyncio.CancelledError:
@@ -96,21 +117,28 @@ async def _automation_scheduler_loop():
             await asyncio.sleep(5)
 
 
-def _ensure_automation_columns() -> None:
-    cols_to_add = [
+def _ensure_schema_upgrades() -> None:
+    auto_cols = [
         ("logPattern", "VARCHAR(256)"),
         ("webhookToken", "VARCHAR(64)"),
         ("retryCount", "INTEGER DEFAULT 0"),
         ("lastRetryAttempt", "INTEGER DEFAULT 0"),
     ]
     with engine.begin() as conn:
-        existing = {
+        existing_auto = {
             row[1]
             for row in conn.execute(text("PRAGMA table_info(automations)")).fetchall()
         }
-        for col_name, col_type in cols_to_add:
-            if col_name not in existing:
+        for col_name, col_type in auto_cols:
+            if col_name not in existing_auto:
                 conn.execute(text(f"ALTER TABLE automations ADD COLUMN {col_name} {col_type}"))
+
+        existing_auth = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(agent_auth)")).fetchall()
+        }
+        if "latestContainers" not in existing_auth:
+            conn.execute(text("ALTER TABLE agent_auth ADD COLUMN latestContainers JSON DEFAULT '[]'"))
 
     db = SessionLocal()
     try:
@@ -128,7 +156,7 @@ def _ensure_automation_columns() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
-    _ensure_automation_columns()
+    _ensure_schema_upgrades()
     db = SessionLocal()
     try:
         seed_database(db)
@@ -146,6 +174,28 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="HyperView Control Plane API", version="0.1.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if (
+        request.method == "OPTIONS"
+        or not path.startswith("/api/")
+        or path in ("/api/health", "/api/auth/login")
+        or path.startswith("/api/agent/")
+        or (path.startswith("/api/automations/") and path.endswith("/webhook"))
+    ):
+        return await call_next(request)
+
+    auth_hdr = request.headers.get("Authorization", "")
+    token = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+    claims = verify_auth_token(token) if token else None
+    if not claims:
+        return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+    request.state.user = claims
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -184,13 +234,79 @@ def health():
     return {"status": "ok", "service": "hyperview-backend", "version": "0.1.0"}
 
 
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordBody(BaseModel):
+    currentPassword: str
+    newPassword: str
+
+
+@app.post("/api/auth/login")
+def login_endpoint(body: LoginBody, db: Session = Depends(get_db)):
+    usr = db.query(UserModel).filter_by(username=body.username.strip()).first()
+    if not usr or not verify_password(body.password, usr.passwordHash):
+        raise HTTPException(401, "Invalid username or password")
+    token = create_auth_token(usr.username, usr.role)
+    append_audit(
+        db,
+        actor="admin",
+        actor_name=usr.username,
+        action="auth.login",
+        target=usr.username,
+        decision="ALLOW",
+        detail={"id": f"Admin {usr.username} masuk ke dashboard", "en": f"Admin {usr.username} signed in"},
+        ip="192.168.1.10",
+    )
+    return {
+        "token": token,
+        "user": {"username": usr.username, "email": usr.email, "role": usr.role},
+    }
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request, db: Session = Depends(get_db)):
+    claims = getattr(request.state, "user", None) or {}
+    usr = db.query(UserModel).filter_by(username=claims.get("sub", "")).first()
+    if not usr:
+        raise HTTPException(401, "User not found")
+    return {"username": usr.username, "email": usr.email, "role": usr.role}
+
+
+@app.post("/api/auth/change-password")
+def change_password_endpoint(body: ChangePasswordBody, request: Request, db: Session = Depends(get_db)):
+    claims = getattr(request.state, "user", None) or {}
+    usr = db.query(UserModel).filter_by(username=claims.get("sub", "admin")).first()
+    if not usr or not verify_password(body.currentPassword, usr.passwordHash):
+        raise HTTPException(400, "Current password is incorrect")
+    if len(body.newPassword.strip()) < 6:
+        raise HTTPException(400, "New password must be at least 6 characters")
+    usr.passwordHash = hash_password(body.newPassword.strip())
+    db.commit()
+    append_audit(
+        db,
+        actor="admin",
+        actor_name=usr.username,
+        action="auth.password_change",
+        target=usr.username,
+        decision="ALLOW",
+        detail={"id": f"Password {usr.username} diperbarui", "en": f"Password for {usr.username} updated"},
+        ip="192.168.1.10",
+    )
+    return {"ok": True}
+
+
 @app.get("/api/bootstrap")
 def bootstrap(db: Session = Depends(get_db)):
     policy = db.query(PolicySettingsModel).filter_by(id="global").first()
     servers = db.query(ServerModel).all()
     forecasts = {s.id: compute_server_forecast(s) for s in servers}
+    fleet_cpu = {s.id: get_metric_series(s, "cpu", "1h", db=db) for s in servers if s.status != "offline"}
     return {
         "servers": [_to_dict(x) for x in servers],
+        "fleetCpuSeries": fleet_cpu,
         "incidents": [_to_dict(x) for x in db.query(IncidentModel).order_by(IncidentModel.startedAt.desc()).all()],
         "approvals": [_to_dict(x) for x in db.query(ApprovalModel).order_by(ApprovalModel.requestedAt.desc()).all()],
         "jobs": [_to_dict(x) for x in db.query(JobModel).order_by(JobModel.startedAt.desc()).all()],
@@ -204,7 +320,10 @@ def bootstrap(db: Session = Depends(get_db)):
         "forecasts": forecasts,
         "auditLog": [_to_dict(x) for x in db.query(AuditEntryModel).order_by(AuditEntryModel.at.desc()).limit(200).all()],
         "aiProviders": [_provider_public(x) for x in db.query(AIProviderModel).all()],
-        "notificationChannels": [_to_dict(x) for x in db.query(NotificationChannelModel).all()],
+        "notificationChannels": [
+            {**_to_dict(x), "config": decrypt_channel_config(x.config)}
+            for x in db.query(NotificationChannelModel).all()
+        ],
         "policy": _to_dict(policy) if policy else None,
         "chatSessions": [_to_dict(x) for x in db.query(ChatSessionModel).order_by(ChatSessionModel.createdAt.desc()).all()],
     }
@@ -381,6 +500,7 @@ def server_telemetry(server_id: str, metric: str = "cpu", range: str = "1h", db:
         if _in_range(j.startedAt):
             ann_type = "ai_action" if j.triggeredBy == "ai" else "job"
             annotations.append({"at": j.startedAt, "type": ann_type, "label": f"{j.id} ({j.tool})", "detail": j.status})
+    auth_rec = db.query(AgentAuthModel).filter_by(serverId=server_id, isReal=True).first()
     return {
         "series": get_metric_series(srv, metric, range, db=db),
         "seriesMap": {
@@ -391,10 +511,41 @@ def server_telemetry(server_id: str, metric: str = "cpu", range: str = "1h", db:
             "netOut": get_metric_series(srv, "netOut", range, db=db),
         },
         "processes": get_server_processes(srv, db=db),
+        "containers": list(auth_rec.latestContainers or []) if auth_rec else [],
         "logs": get_server_logs(srv, db=db),
         "annotations": annotations,
         "forecast": compute_server_forecast(srv),
     }
+
+
+class ContainerActionBody(BaseModel):
+    container: str
+    action: str
+
+
+class QuickCommandBody(BaseModel):
+    command: str
+
+
+@app.post("/api/servers/{server_id}/container")
+def container_action(server_id: str, body: ContainerActionBody, db: Session = Depends(get_db)):
+    return execute_container_action(
+        db,
+        server_id=server_id,
+        container=body.container,
+        action=body.action,
+        triggered_by="admin",
+    )
+
+
+@app.post("/api/servers/{server_id}/command")
+def quick_command(server_id: str, body: QuickCommandBody, db: Session = Depends(get_db)):
+    return execute_quick_command(
+        db,
+        server_id=server_id,
+        command=body.command,
+        triggered_by="admin",
+    )
 
 
 class ServiceActionBody(BaseModel):
@@ -1073,11 +1224,11 @@ def update_channel(channel_id: str, body: ChannelPatchBody, db: Session = Depend
     if body.enabled is not None:
         ch.enabled = body.enabled
     if body.config is not None:
-        ch.config = body.config
+        ch.config = encrypt_channel_config(body.config)
     if body.events is not None:
         ch.events = body.events
     db.commit()
-    return _to_dict(ch)
+    return {**_to_dict(ch), "config": decrypt_channel_config(ch.config)}
 
 
 @app.post("/api/notifications/telegram/test")
@@ -1283,6 +1434,7 @@ async def send_chat_message(session_id: str, body: SendChatBody, db: Session = D
         lang=body.lang,
         provider_id=body.providerId,
         model_override=body.model,
+        history=list(sess.messages or [])[-8:],
     )
 
     msgs = list(sess.messages or [])
@@ -1510,6 +1662,24 @@ def delete_silence(silence_id: str, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 # Real Linux Agent Protocol (VirtualBox / Proxmox / VPS)
 # ---------------------------------------------------------------------------
+RUST_AGENT_VERSION = "0.2.0-rs"
+
+
+def _agent_root_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "agent"
+
+
+def _list_rust_binary_arches() -> list[str]:
+    dist_dir = _agent_root_dir() / "dist"
+    if not dist_dir.is_dir():
+        return []
+    arches: list[str] = []
+    for p in dist_dir.glob("hyperview-agent-linux-*"):
+        if p.is_file() and p.stat().st_size > 0:
+            arches.append(p.name.removeprefix("hyperview-agent-linux-"))
+    return sorted(arches)
+
+
 @app.get("/api/agent/info")
 def agent_host_info():
     candidates: list[str] = []
@@ -1524,7 +1694,13 @@ def agent_host_info():
     # Prefer typical LAN / VirtualBox Host-Only IPs first
     candidates.sort(key=lambda x: (0 if x.startswith("192.168.") else (1 if x.startswith("10.") else 2), x))
     default_host = candidates[0] if candidates else "192.168.1.3"
-    return {"defaultHost": default_host, "candidateHosts": candidates, "port": 8000}
+    return {
+        "defaultHost": default_host,
+        "candidateHosts": candidates,
+        "port": 8000,
+        "rustBinaryArches": _list_rust_binary_arches(),
+        "agentVersion": RUST_AGENT_VERSION,
+    }
 
 
 @app.get("/api/agent/install.sh", response_class=PlainTextResponse)
@@ -1535,6 +1711,47 @@ def get_install_script():
 @app.get("/api/agent/agent.py", response_class=PlainTextResponse)
 def get_agent_py():
     return AGENT_PY_SOURCE
+
+
+@app.get("/api/agent/binary/{arch}")
+def get_agent_rust_binary(arch: str):
+    norm = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(arch.lower())
+    if not norm:
+        raise HTTPException(400, f"Unsupported architecture: {arch}")
+    bin_path = _agent_root_dir() / "dist" / f"hyperview-agent-linux-{norm}"
+    if not bin_path.is_file():
+        raise HTTPException(404, f"Rust binary for {norm} not built")
+    return FileResponse(
+        path=str(bin_path),
+        media_type="application/octet-stream",
+        filename=f"hyperview-agent-linux-{norm}",
+    )
+
+
+@app.get("/api/agent/agent-rs.tar.gz")
+def get_agent_rust_source_tarball():
+    agent_dir = _agent_root_dir()
+    if not (agent_dir / "Cargo.toml").is_file():
+        raise HTTPException(404, "Rust agent source not found")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for fname in ("Cargo.toml", "Cargo.lock", "README.md"):
+            fpath = agent_dir / fname
+            if fpath.is_file():
+                tar.add(str(fpath), arcname=fname)
+        src_dir = agent_dir / "src"
+        if src_dir.is_dir():
+            for p in sorted(src_dir.rglob("*")):
+                if p.is_file():
+                    rel = p.relative_to(agent_dir).as_posix()
+                    tar.add(str(p), arcname=rel)
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/gzip",
+        headers={"Content-Disposition": 'attachment; filename="hyperview-agent-rs.tar.gz"'},
+    )
 
 
 @app.get("/api/agent/trigger.sh", response_class=PlainTextResponse)
@@ -1556,6 +1773,7 @@ class AgentEnrollBody(BaseModel):
     env: str = "lab"
     provider: str = "virtualbox"
     cpuCores: int = 2
+    agentVersion: str | None = None
 
 
 @app.post("/api/agent/enroll")
@@ -1569,6 +1787,7 @@ def real_agent_enroll(body: AgentEnrollBody, db: Session = Depends(get_db)):
         srv.os = body.os or srv.os
         srv.env = body.env or srv.env
         srv.provider = body.provider or srv.provider
+        srv.agentVersion = body.agentVersion or srv.agentVersion or "0.1.0-py"
         srv.status = "online"
         srv.lastSeen = now_iso()
     else:
@@ -1582,7 +1801,7 @@ def real_agent_enroll(body: AgentEnrollBody, db: Session = Depends(get_db)):
             env=body.env,
             status="online",
             location=f"Real Agent · {body.provider}",
-            agentVersion="0.1.0-py",
+            agentVersion=body.agentVersion or "0.1.0-py",
             uptimeSec=0,
             cpuCores=max(1, body.cpuCores),
             ramTotalGb=2,
@@ -1628,6 +1847,7 @@ def _verify_agent_token(db: Session, token: str | None) -> AgentAuthModel:
 
 class AgentHeartbeatBody(BaseModel):
     serverId: str | None = None
+    agentVersion: str | None = None
     hostname: str = ""
     ip: str = ""
     os: str = ""
@@ -1638,6 +1858,7 @@ class AgentHeartbeatBody(BaseModel):
     metrics: dict
     services: list[dict] = []
     processes: list[dict] = []
+    containers: list[dict] = []
     logs: list[dict] = []
 
 
@@ -1652,6 +1873,8 @@ async def real_agent_heartbeat(
     if not srv:
         raise HTTPException(404, "Server not found")
 
+    if body.agentVersion:
+        srv.agentVersion = body.agentVersion
     if body.hostname:
         srv.hostname = body.hostname
     if body.ip:
@@ -1672,6 +1895,7 @@ async def real_agent_heartbeat(
     srv.status = "critical" if (cpu >= 90 or ram >= 92) else ("warning" if (cpu >= 80 or ram >= 85) else "online")
 
     auth.latestProcesses = body.processes[:15]
+    auth.latestContainers = body.containers[:30]
 
     ts_ms = datetime.now(timezone.utc).timestamp() * 1000
     db.add(
@@ -1708,6 +1932,12 @@ async def real_agent_heartbeat(
     db.commit()
     for note in alert_notes + log_auto_notes:
         await dispatch_alert_notifications(db, **note)
+    for note in alert_notes:
+        if note.get("aiAutoInvestigate") and note.get("incidentId"):
+            try:
+                await auto_investigate_incident(db, note["incidentId"])
+            except Exception:
+                pass
     return {"ok": True}
 
 

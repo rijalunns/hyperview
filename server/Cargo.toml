@@ -1,0 +1,36 @@
+[package]
+name = "hyperview-server"
+version = "0.2.0"
+edition = "2021"
+description = "Single-binary Rust Control Plane + Embedded React SPA for HyperView"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+r2d2 = "0.8"
+r2d2_sqlite = "0.25"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
+fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+base64 = "0.22"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+regex = "1"
+dotenvy = "0.15"
+flate2 = "1"
+tar = "0.4"
+rust-embed = "8"
+mime_guess = "2"
+
+[profile.release]
+lto = "thin"
+strip = true
