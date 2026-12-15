@@ -73,7 +73,7 @@ export function AlertRulesPage() {
 
   const handleCreateSilence = async (e: React.FormEvent) => {
     e.preventDefault()
-    let targetLabel = 'All Fleet'
+    let targetLabel = 'All Servers'
     if (silTarget.startsWith('env:')) {
       targetLabel = `Environment: ${silTarget.slice(4)}`
     } else if (silTarget.startsWith('srv:')) {
@@ -456,7 +456,7 @@ export function AlertRulesPage() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">All Fleet</SelectItem>
+                  <SelectItem value="all">All Servers</SelectItem>
                   <SelectItem value="env:production">Environment: production</SelectItem>
                   <SelectItem value="env:staging">Environment: staging</SelectItem>
                   <SelectItem value="env:lab">Environment: lab</SelectItem>

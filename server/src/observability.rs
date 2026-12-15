@@ -1,23 +1,91 @@
 use crate::state::{now_iso, parse_iso};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use regex::Regex;
+use rustls_pki_types::ServerName;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 
 static RE_IP: OnceLock<Regex> = OnceLock::new();
 static RE_HEX: OnceLock<Regex> = OnceLock::new();
 static RE_TS: OnceLock<Regex> = OnceLock::new();
 static RE_NUM: OnceLock<Regex> = OnceLock::new();
 
+static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+fn tls_client_config() -> Arc<ClientConfig> {
+    TLS_CONFIG
+        .get_or_init(|| {
+            let mut root_store = RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+            let cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("valid TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            Arc::new(cfg)
+        })
+        .clone()
+}
+
+async fn inspect_ssl_live(host: &str, port: u16) -> Option<(i64, Option<String>)> {
+    let server_name = ServerName::try_from(host.to_string()).ok()?;
+    let connector = TlsConnector::from(tls_client_config());
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let tls = tokio::time::timeout(
+        Duration::from_secs(5),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let (_, session) = tls.get_ref();
+    let cert_der = session.peer_certificates()?.first()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der.as_ref()).ok()?;
+    let not_after_ts = cert.validity().not_after.timestamp();
+    let days_left = ((not_after_ts - Utc::now().timestamp()) / 86_400).max(0);
+    let issuer = cert
+        .issuer()
+        .iter_organization()
+        .next()
+        .or_else(|| cert.issuer().iter_common_name().next())
+        .and_then(|attr| attr.as_str().ok())
+        .map(ToString::to_string);
+    Some((days_left, issuer))
+}
+
+fn parse_https_host_port(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return Some((h.to_string(), port));
+        }
+    }
+    Some((authority.to_string(), 443))
+}
+
 pub async fn probe_monitor(http: &reqwest::Client, mon: &mut Value) -> Value {
     let t0 = Instant::now();
     let mut ok = false;
     let mut status_code: Option<i64> = None;
-    let ssl_days: Option<i64> = mon.get("sslDaysLeft").and_then(|v| v.as_i64());
-    let ssl_issuer: Option<String> = mon
+    let mut ssl_days: Option<i64> = mon.get("sslDaysLeft").and_then(|v| v.as_i64());
+    let mut ssl_issuer: Option<String> = mon
         .get("sslIssuer")
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
@@ -63,6 +131,16 @@ pub async fn probe_monitor(http: &reqwest::Client, mon: &mut Value) -> Value {
             }
             Err(e) => {
                 last_error = Some(e.to_string());
+            }
+        }
+        if ok {
+            if let Some((host, port)) = parse_https_host_port(&url) {
+                if let Some((days, issuer)) = inspect_ssl_live(&host, port).await {
+                    ssl_days = Some(days);
+                    if issuer.is_some() {
+                        ssl_issuer = issuer;
+                    }
+                }
             }
         }
     }
