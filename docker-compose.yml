@@ -1,15 +1,32 @@
 services:
   hyperview:
     build: .
+    image: hyperview:latest
     container_name: hyperview
+    restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${HYPERVIEW_PORT:-8000}:8000"
     volumes:
       - ./data:/app/data
     environment:
       - HOST=0.0.0.0
       - PORT=8000
       - DB_PATH=/app/data/hyperview.db
+      - TZ=${TZ:-Asia/Jakarta}
+      - PUBLIC_HOST=${PUBLIC_HOST:-}
+      - PUBLIC_PORT=${PUBLIC_PORT:-${HYPERVIEW_PORT:-8000}}
       - MASTER_KEY=${MASTER_KEY:-hyperview-dev-master-key-change-in-prod}
       - ADMIN_DEFAULT_PASSWORD=${ADMIN_DEFAULT_PASSWORD:-hyperview}
-    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

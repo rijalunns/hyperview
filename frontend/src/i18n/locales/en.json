@@ -296,6 +296,11 @@
     "sentAll": "Report dispatched to active channels",
     "sentTelegram": "Report sent to admin Telegram!",
     "period": "Period",
+    "generatedAt": "Generated at",
+    "summary": "Executive Summary",
+    "daily": "Daily",
+    "weekly": "Weekly",
+    "emptyList": "No archived reports yet",
     "deleted": "Report deleted.",
     "empty": "No reports yet. Click Generate Daily or Weekly Report to create one."
   },

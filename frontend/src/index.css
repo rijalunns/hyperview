@@ -170,3 +170,62 @@
 .prose-hv strong { @apply font-semibold; }
 .prose-hv a { @apply text-foreground underline underline-offset-2; }
 .prose-hv blockquote { @apply border-l-2 border-border pl-3 text-muted-foreground my-2; }
+
+/* Structured report document typography */
+.prose-report h2 {
+  @apply mt-6 mb-3 border-b border-border/70 pb-1.5 text-[15px] font-semibold tracking-tight text-foreground;
+}
+.prose-report h2:first-child {
+  @apply mt-0;
+}
+.prose-report h3 {
+  @apply mt-4 mb-2 text-sm font-semibold text-foreground;
+}
+.prose-report ul,
+.prose-report ol {
+  @apply my-2.5 space-y-1.5 pl-5;
+}
+.prose-report table {
+  @apply my-0 w-full border-collapse text-xs;
+}
+.prose-report thead th {
+  @apply border-b border-border bg-muted/50 px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-muted-foreground;
+}
+.prose-report tbody td {
+  @apply border-b border-border/60 px-3 py-2 tabular-nums;
+}
+.prose-report tbody tr:last-child td {
+  @apply border-b-0;
+}
+.prose-report hr {
+  @apply my-5 border-border/70;
+}
+
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+    --background: #ffffff;
+    --foreground: #111111;
+    --card: #ffffff;
+    --card-foreground: #111111;
+    --muted: #f4f4f5;
+    --muted-foreground: #52525b;
+    --border: #d4d4d8;
+  }
+
+  h2,
+  h3,
+  tr,
+  .report-kpi-grid {
+    break-inside: avoid;
+  }
+}

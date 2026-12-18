@@ -1,0 +1,16 @@
+.git
+.gitignore
+backend/
+data/
+*.db
+*.db-*
+.env
+.env.*
+!.env.example
+frontend/node_modules
+frontend/dist
+server/target
+agent/target
+agent/dist
+*.log
+README.md

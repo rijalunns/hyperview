@@ -40,15 +40,20 @@ HyperView/
 
 ### Opsi 1: Docker Compose *(Direkomendasikan untuk Home Server / VPS)*
 
-Pastikan Docker & Docker Compose sudah terpasang, lalu jalankan:
+Pastikan Docker & Docker Compose v2 sudah terpasang, lalu jalankan:
 
 ```bash
 git clone https://github.com/rijalunns/hyperview.git
 cd hyperview
-docker compose up -d
+
+# Salin template .env dan isi konfigurasi home server Anda
+cp .env.example .env
+# Edit .env: isi PUBLIC_HOST=<IP-LAN-HOMESERVER>, MASTER_KEY (openssl rand -hex 32), dan ADMIN_DEFAULT_PASSWORD
+
+docker compose up -d --build
 ```
 
-Buka dashboard di **`http://<IP-SERVER>:8000`**. Database otomatis tersimpan di folder `./data/hyperview.db`.
+Buka dashboard di **`http://<IP-SERVER>:8000`**. Database SQLite otomatis tersimpan di folder `./data/hyperview.db`.
 
 ---
 
@@ -117,7 +122,11 @@ Variabel environment opsional (bisa diatur di `.env` atau `docker-compose.yml`):
 | Variabel | Default | Keterangan |
 |---|---|---|
 | `HOST` | `0.0.0.0` | Alamat bind server |
-| `PORT` | `8000` | Port HTTP dashboard & API |
+| `PORT` | `8000` | Port HTTP dashboard & API internal |
+| `HYPERVIEW_PORT` | `8000` | Port yang diekspos Docker Compose ke host |
+| `PUBLIC_HOST` | *(kosong)* | IP LAN / domain home server untuk skrip installer agent |
+| `PUBLIC_PORT` | `8000` | Port publik untuk skrip installer agent |
+| `TZ` | `Asia/Jakarta` | Zona waktu container & laporan |
 | `DB_PATH` | `./data/hyperview.db` | Lokasi file SQLite |
 | `MASTER_KEY` | `hyperview-dev-master-key-change-in-prod` | Kunci enkripsi Fernet & JWT (**wajib diganti di production**) |
 | `ADMIN_DEFAULT_PASSWORD` | `hyperview` | Password awal saat database baru dibuat |

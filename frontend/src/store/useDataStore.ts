@@ -1066,47 +1066,95 @@ export const useDataStore = create<DataState>((set, get) => ({
       return rpt
     }
     const summary = get().getSummary()
-    const nowIso = new Date().toISOString()
+    const servers = get().servers
+    const openIncs = get().incidents.filter((i) => !['resolved', 'ignored'].includes(i.status))
+    const uptimeMonitors = get().uptimeMonitors
+    const jobs = get().jobs
+    const now = new Date()
+    const nowIso = now.toISOString()
     const id = `RPT-${Math.floor(320 + Math.random() * 600)}`
     const labelId = type === 'daily' ? 'Harian' : 'Mingguan'
     const labelEn = type === 'daily' ? 'Daily' : 'Weekly'
+    const dateId = now.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })
+    const dateEn = now.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+
+    const srvRowsId =
+      servers.length === 0
+        ? '_Belum ada server yang terdaftar._'
+        : [
+            '| Server | Env | Status | CPU | RAM | Disk | Agent |',
+            '| --- | --- | --- | ---: | ---: | ---: | --- |',
+            ...servers.map((s) => {
+              const cpu = s.status === 'offline' ? '—' : `${s.metrics.cpu.toFixed(1)}%`
+              const ram = s.status === 'offline' ? '—' : `${s.metrics.ram.toFixed(1)}%`
+              const st = s.status === 'critical' ? 'Kritis' : s.status.charAt(0).toUpperCase() + s.status.slice(1)
+              return `| **${s.name}** | \`${s.env}\` | ${st} | ${cpu} | ${ram} | ${s.metrics.disk.toFixed(1)}% | \`${s.agentVersion}\` |`
+            }),
+          ].join('\n')
+
+    const srvRowsEn =
+      servers.length === 0
+        ? '_No servers registered yet._'
+        : [
+            '| Server | Env | Status | CPU | RAM | Disk | Agent |',
+            '| --- | --- | --- | ---: | ---: | ---: | --- |',
+            ...servers.map((s) => {
+              const cpu = s.status === 'offline' ? '—' : `${s.metrics.cpu.toFixed(1)}%`
+              const ram = s.status === 'offline' ? '—' : `${s.metrics.ram.toFixed(1)}%`
+              const st = s.status.charAt(0).toUpperCase() + s.status.slice(1)
+              return `| **${s.name}** | \`${s.env}\` | ${st} | ${cpu} | ${ram} | ${s.metrics.disk.toFixed(1)}% | \`${s.agentVersion}\` |`
+            }),
+          ].join('\n')
+
+    const jobsOk = jobs.filter((j) => j.status === 'success').length
+    const jobsFail = jobs.filter((j) => j.status === 'failed').length
+    const upCount = uptimeMonitors.filter((u) => u.status === 'up').length
+
     const rpt: Report = {
       id,
       type,
       title: {
-        id: `Laporan ${labelId} (Dibuat Langsung)`,
-        en: `${labelEn} Report (Generated Now)`,
+        id: `Laporan ${labelId} — ${dateId}`,
+        en: `${labelEn} Report — ${dateEn}`,
       },
       periodStart: new Date(Date.now() - (type === 'daily' ? 86400_000 : 7 * 86400_000)).toISOString(),
       periodEnd: nowIso,
       createdAt: nowIso,
       summary: {
-        id: `${summary.servers.online}/${summary.servers.total} server online, ${summary.openIncidents} insiden aktif, rata-rata CPU ${summary.avgCpu}% & RAM ${summary.avgRam}%.`,
-        en: `${summary.servers.online}/${summary.servers.total} servers online, ${summary.openIncidents} open incidents, avg CPU ${summary.avgCpu}% & RAM ${summary.avgRam}%.`,
+        id: `${summary.servers.online}/${summary.servers.total} server aktif, ${summary.openIncidents} insiden berjalan, rata-rata CPU ${summary.avgCpu}% & RAM ${summary.avgRam}%.`,
+        en: `${summary.servers.online}/${summary.servers.total} servers active, ${summary.openIncidents} open incidents, avg CPU ${summary.avgCpu}% & RAM ${summary.avgRam}%.`,
       },
       highlights: [
         { label: { id: 'Server Online', en: 'Online Servers' }, value: `${summary.servers.online}/${summary.servers.total}`, trend: 'flat' },
-        { label: { id: 'CPU Rata-rata', en: 'Avg CPU' }, value: `${summary.avgCpu}%`, trend: 'flat' },
-        { label: { id: 'RAM Rata-rata', en: 'Avg RAM' }, value: `${summary.avgRam}%`, trend: 'flat' },
+        { label: { id: 'CPU Rata-rata', en: 'Avg CPU' }, value: `${summary.avgCpu}%`, trend: summary.avgCpu >= 80 ? 'up' : 'flat' },
+        { label: { id: 'RAM Rata-rata', en: 'Avg RAM' }, value: `${summary.avgRam}%`, trend: summary.avgRam >= 85 ? 'up' : 'flat' },
         { label: { id: 'Insiden Aktif', en: 'Open Incidents' }, value: `${summary.openIncidents}`, trend: summary.openIncidents > 0 ? 'up' : 'down' },
       ],
       content: {
-        id: `## Ringkasan Fleet Saat Ini
-- **Total Server:** ${summary.servers.total} (${summary.servers.online} online, ${summary.servers.warning} warning, ${summary.servers.critical} kritis, ${summary.servers.offline} offline)
-- **Rata-rata CPU:** ${summary.avgCpu}% | **Rata-rata RAM:** ${summary.avgRam}%
-- **Insiden Aktif:** ${summary.openIncidents} | **Approval Menunggu:** ${summary.pendingApprovals}
+        id: `## 1. Ringkasan Eksekutif
+- **Ketersediaan Server:** ${summary.servers.online} online, ${summary.servers.warning} warning, ${summary.servers.critical} kritis, ${summary.servers.offline} offline (total ${summary.servers.total})
+- **Rata-rata Beban:** CPU **${summary.avgCpu}%** · RAM **${summary.avgRam}%**
+- **Insiden & Persetujuan:** ${openIncs.length} insiden aktif · ${summary.pendingApprovals} persetujuan menunggu
+- **Monitor & Operasional:** ${upCount}/${uptimeMonitors.length} endpoint up · ${jobs.length} job (${jobsOk} sukses, ${jobsFail} gagal)
 
-## Rekomendasi AI
-1. Tinjau antrean persetujuan yang masih menunggu agar beban node kritis segera pulih.
-2. Pantau kapasitas disk server backup secara berkala.`,
-        en: `## Current Fleet Summary
-- **Total Servers:** ${summary.servers.total} (${summary.servers.online} online, ${summary.servers.warning} warning, ${summary.servers.critical} critical, ${summary.servers.offline} offline)
-- **Average CPU:** ${summary.avgCpu}% | **Average RAM:** ${summary.avgRam}%
-- **Open Incidents:** ${summary.openIncidents} | **Pending Approvals:** ${summary.pendingApprovals}
+## 2. Status & Sumber Daya Server
+${srvRowsId}
 
-## AI Recommendations
-1. Review pending approval items so critical nodes recover promptly.
-2. Monitor backup storage capacity regularly.`,
+## 3. Rekomendasi Tindakan
+1. Tinjau antrean persetujuan AI (${summary.pendingApprovals}) dan insiden aktif (${openIncs.length}) bila ada.
+2. Pastikan service \`hyperview-agent\` aktif pada setiap server yang dipantau.`,
+        en: `## 1. Executive Summary
+- **Server Availability:** ${summary.servers.online} online, ${summary.servers.warning} warning, ${summary.servers.critical} critical, ${summary.servers.offline} offline (total ${summary.servers.total})
+- **Average Utilization:** CPU **${summary.avgCpu}%** · RAM **${summary.avgRam}%**
+- **Incidents & Approvals:** ${openIncs.length} open incidents · ${summary.pendingApprovals} pending approvals
+- **Monitors & Operations:** ${upCount}/${uptimeMonitors.length} endpoints up · ${jobs.length} jobs (${jobsOk} succeeded, ${jobsFail} failed)
+
+## 2. Server Health & Resources
+${srvRowsEn}
+
+## 3. Actionable Recommendations
+1. Review any pending AI approvals (${summary.pendingApprovals}) and open incidents (${openIncs.length}).
+2. Ensure \`hyperview-agent\` remains healthy across all monitored hosts.`,
       },
     }
     set((s) => ({ reports: [rpt, ...s.reports] }))

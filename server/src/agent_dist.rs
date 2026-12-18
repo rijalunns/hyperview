@@ -82,14 +82,27 @@ fn detect_candidate_hosts() -> Vec<String> {
 }
 
 async fn agent_host_info(State(state): State<AppState>) -> Json<Value> {
-    let candidates = detect_candidate_hosts();
+    let mut candidates = detect_candidate_hosts();
+    if let Some(public_host) = std::env::var("PUBLIC_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        candidates.retain(|c| c != &public_host);
+        candidates.insert(0, public_host);
+    }
     let default_host = candidates
         .first()
         .cloned()
         .unwrap_or_else(|| "192.168.1.3".to_string());
-    let port: u16 = std::env::var("PORT")
+    let port: u16 = std::env::var("PUBLIC_PORT")
         .ok()
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.trim().parse().ok())
+        .or_else(|| {
+            std::env::var("PORT")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        })
         .unwrap_or(8000);
     Json(json!({
         "defaultHost": default_host,

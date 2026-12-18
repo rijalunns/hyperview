@@ -296,6 +296,11 @@
     "sentAll": "Laporan dikirim ke channel aktif",
     "sentTelegram": "Laporan dikirim ke Telegram admin!",
     "period": "Periode",
+    "generatedAt": "Dibuat pada",
+    "summary": "Ringkasan Eksekutif",
+    "daily": "Harian",
+    "weekly": "Mingguan",
+    "emptyList": "Belum ada arsip laporan",
     "deleted": "Laporan berhasil dihapus.",
     "empty": "Belum ada laporan. Klik Buat Laporan Harian atau Mingguan untuk membuat."
   },

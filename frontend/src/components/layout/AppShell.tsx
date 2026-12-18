@@ -272,11 +272,11 @@ export function AppShell() {
   }
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-background text-foreground">
+    <div className="flex h-screen w-full overflow-hidden bg-background text-foreground print:block print:h-auto print:overflow-visible">
       {/* Desktop Sidebar */}
       <aside
         className={cn(
-          'hidden shrink-0 border-r border-sidebar-border bg-sidebar transition-all duration-200 lg:block',
+          'hidden shrink-0 border-r border-sidebar-border bg-sidebar transition-all duration-200 lg:block print:hidden',
           sidebarCollapsed ? 'w-16' : 'w-60',
         )}
       >
@@ -284,9 +284,9 @@ export function AppShell() {
       </aside>
 
       {/* Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden print:block print:overflow-visible">
         {/* Topbar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3 sm:px-6">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3 sm:px-6 print:hidden">
           <div className="flex items-center gap-2">
             {/* Mobile menu trigger */}
             <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
@@ -402,7 +402,7 @@ export function AppShell() {
 
         {/* Global Kill Switch Banner */}
         {policy.killSwitch && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-red-500/40 bg-red-500/15 px-4 py-2 text-xs font-medium text-red-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-red-500/40 bg-red-500/15 px-4 py-2 text-xs font-medium text-red-400 print:hidden">
             <div className="flex items-center gap-2">
               <ShieldAlert className="size-4 shrink-0" />
               <span>{t('topbar.killSwitchBanner')}</span>
@@ -421,7 +421,7 @@ export function AppShell() {
         )}
 
         {/* Routed Page Content */}
-        <main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+        <main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6 print:overflow-visible print:p-0">
           <Outlet />
         </main>
       </div>
